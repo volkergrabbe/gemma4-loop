@@ -32,7 +32,12 @@ def load_base(model_id: str, use_4bit: bool, dtype=torch.bfloat16):
         Gemma4UnifiedForConditionalGeneration,
     )
 
-    kwargs = {"dtype": dtype}
+    # trust_remote_code: transformers 5.26 pulls the activation kernel from
+    # kernels-community via the `kernels` lib, which phones home to verify the
+    # publisher. With HF unreachable (VM 502 lost huggingface.co connectivity
+    # after the storage crash) that check raises; the pinned local checkpoint
+    # does not need it.
+    kwargs = {"dtype": dtype, "trust_remote_code": True}
     if use_4bit:
         from transformers import BitsAndBytesConfig
 
