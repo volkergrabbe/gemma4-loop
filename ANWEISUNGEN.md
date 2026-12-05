@@ -58,7 +58,7 @@ qm guest exec 502 -- bash -lc "cd /home/administrator/src/llama.cpp && nohup ./b
 
 | Größe | Wert |
 |---|---|
-| Trainierbar | ~6 M Parameter (0,05 % von 11,95 B) |
+| Trainierbar | 4.410.223 Parameter (0,037 % von 11,96 Mrd.) — exakt aus der Config gerechnet |
 | VRAM 4-bit | ~8,3 GB Gewichte + ~1–2 GB Aktivierungen bei seq 512 |
 | Checkpoint | `adapter.pt` ≈ 25 MB, `bridge.pt` ≈ 59 MB (3840² fp32) |
 
@@ -81,3 +81,25 @@ In dieser Reihenfolge:
 * `eval.py`: `T=2` muss **niedrigere** Cross-Entropy liefern als `T=1`. Wenn
   nicht, reicht die Kapazität nicht — `lora_r` erhöhen oder das Loop-Fenster
   auf zwei Makroblöcke vergrößern.
+
+## 7. Veröffentlichen (GitHub)
+
+```bash
+cd ~/projects/gemma4-loop
+git add -A && git commit -m "…"
+git push -u origin main      # Remote: github.com/volkergrabbe/gemma4-loop
+```
+
+Öffentlich ist nur, was im Commit liegt: Code, Tests, README, DOKUMENTATION, POSTS.md, Grafik.
+`runs/` und `.venv/` sind ausgeschlossen. Nach dem Push den Link ohne Login prüfen
+(HTTP 200 auf `https://github.com/volkergrabbe/gemma4-loop`) — der Post verlinkt genau darauf.
+
+## 8. Posts planen (Buffer)
+
+1. Bilder öffentlich ablegen: `website/assets/img/` im Repo `mitakuye-project`, Push, Deploy
+   abwarten, dann `https://mitakuye.systems/assets/img/<datei>.png` mit 200 + `image/png` prüfen.
+2. LinkedIn (Kanal `volker-grabbe`, ID `69c295eaaf47dacb694d2d0d`): Text aus `POSTS.md`,
+   Bild `loop_quadrat.png`, 1. Kommentar ins Feld `metadata.linkedin.firstComment`.
+3. Bluesky (Kanal `volkergrabbe.bsky.social`, ID `69c29743af47dacb694d3189`): `loop_quer.png`.
+4. Facebook hat **keinen Buffer-Kanal** (Plan-Limit: 2 Kanäle) — von Hand posten.
+5. Nach dem Planen `list_posts` gegenlesen: Text unverändert, Bild-URL gesetzt, Zeit korrekt.

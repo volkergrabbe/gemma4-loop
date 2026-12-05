@@ -1,8 +1,8 @@
 # Gemma 4 12B — Depth-Loop-Adapter (Option A)
 
 Recurrent-Depth-Retrofit für `google/gemma-4-12B-it` (Gemma 4 12B Unified).
-Basis-Modell bleibt eingefroren, trainiert wird ein Adapter mit ~0,05 % der
-Parameter. `T=1` ist **bit-identisch** zum unveränderten Modell.
+Basis-Modell bleibt eingefroren, trainiert wird ein Adapter mit 4.410.223
+Parametern (0,037 % von 11.959.730.224). `T=1` ist **bit-identisch** zum unveränderten Modell.
 
 ```
 gemma4_loop/

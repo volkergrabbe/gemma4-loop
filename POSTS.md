@@ -33,7 +33,7 @@ Offen ist der KV-Cache. Ohne virtuelles Layer-Indexing läuft die Generierung pe
 
 Code, Tests und der ehrliche Stand: github.com/volkergrabbe/gemma4-loop
 
-#Gemma #LocalLLM #AMD #ROCm #OpenSource
+#Gemma #LocalLLM #OpenSource #LLM #MachineLearning
 
 **1. Kommentar:** Der Teil, der mich am längsten aufgehalten hat: `position_embeddings` ist bei Gemma 4 ein Dict pro Layer-Typ, kein gemeinsames Tupel — globale Layer fahren proportionales RoPE mit head_dim 512, lokale Standard-RoPE mit 256. Ein geteiltes Tupel verdreht die halbe Schleife. Wer loopt, ohne das zu wissen, misst Unsinn. Was mich interessiert: hat jemand von euch Looping auf einer Karte unter 16 GB laufen?
 
@@ -69,11 +69,14 @@ Code und Stand zum Mitlesen: github.com/volkergrabbe/gemma4-loop
 
 ## Planung (Buffer, Europe/Berlin)
 
-| Kanal | Zeit | Bild |
-|---|---|---|
-| LinkedIn (volker-grabbe) | Di 09.12.2026, 08:15 | `loop_quadrat.png` (1200×1200) |
-| Bluesky (volkergrabbe.bsky.social) | Di 09.12.2026, 12:10 | `loop_quer.png` (1200×675) |
-| Facebook | manuell, Di 09.12.2026 | `loop_quadrat.png` |
+| Kanal | Zeit | Bild | Stand |
+|---|---|---|---|
+| LinkedIn (volker-grabbe) | Di 09.12.2026, 08:15 | `loop_quadrat.png` (1200×1200) | Draft `6b13cc0a7dfe7571aa422547` |
+| Bluesky (volkergrabbe.bsky.social) | Di 09.12.2026, 12:10 | `loop_quer.png` (1200×675) | Draft `6b13cc0ceaa13026b653b660` |
+| Facebook | manuell, Di 09.12.2026 | `loop_quadrat.png` | kein Buffer-Kanal |
+
+Beide Drafts liegen mit Datum in Buffer und gehen erst raus, wenn sie im Buffer-Dashboard
+freigegeben werden (`addPostToQueue` bzw. „Schedule").
 
 Bilder müssen vor dem Planen öffentlich erreichbar sein (Buffer akzeptiert nur URLs):
 Upload nach `mitakuye-project` unter `website/assets/img/`, Deploy prüfen, dann
