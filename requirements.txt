@@ -1,0 +1,9 @@
+# CPU smoke test
+torch>=2.6
+transformers==5.26.0    # adapter touches internal Gemma4Unified APIs
+datasets>=3.0
+accelerate>=1.0
+numpy>=2.0
+
+# only for --4bit (Linux + NVIDIA)
+# bitsandbytes>=0.45

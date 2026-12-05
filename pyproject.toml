@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemma4-loop"
+version = "0.1.0"
+description = "Depth-loop (recurrent-depth) adapter for google/gemma-4-12B-it"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["torch>=2.6", "transformers==5.26.0", "datasets>=3.0", "accelerate>=1.0"]
+
+[tool.setuptools]
+packages = ["gemma4_loop"]

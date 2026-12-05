@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+runs/
+*.pt
+*.log
+bilder/*.html
+
+# result artefacts are not committed (train them locally)
+runs/**/history.json

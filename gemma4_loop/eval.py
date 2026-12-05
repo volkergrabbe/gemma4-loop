@@ -1,0 +1,132 @@
+"""Evaluate a trained depth-loop adapter: T=1 vs T=2/T=3.
+
+Two measurements, both honest:
+
+* teacher-forced cross-entropy on a held-out slice (cheap, deterministic)
+* greedy generation with **full re-forward per token** (no KV cache -- the loop
+  needs a virtual-layer cache, which is a separate piece of work). Slow but
+  correct, and it prints tokens/s so the cost is visible.
+
+    .venv/bin/python -m gemma4_loop.eval --run runs/loop12b --limit 40 --gen 6
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import torch
+
+
+def load_adapter(run: Path, model_id: str | None = None, use_4bit: bool = True, device: str = "cuda"):
+    from gemma4_loop.adapter import Gemma4LoopAdapter
+    from gemma4_loop.train import load_base
+
+    cfg = json.loads((run / "adapter_config.json").read_text())
+    base, tok = load_base(model_id or cfg["base_model"], use_4bit)
+    adapter = Gemma4LoopAdapter(
+        base,
+        loop_start=cfg["loop_start"],
+        loop_end=cfg["loop_end"],
+        max_loops=cfg["max_loops"],
+        lora_r=cfg["lora_r"],
+        lora_alpha=cfg["lora_alpha"],
+    )
+    state = torch.load(run / "adapter.pt", map_location="cpu", weights_only=True)
+    missing, unexpected = adapter.load_state_dict(state, strict=False)
+    bridge_path = run / "bridge.pt"
+    if bridge_path.exists():
+        adapter.set_bridge(torch.load(bridge_path, map_location="cpu", weights_only=True))
+    adapter.eval()
+    return adapter, tok, cfg, missing, unexpected
+
+
+@torch.no_grad()
+def held_out_loss(adapter, tok, examples, loops: list[int], limit: int, seq_len: int = 1024):
+    from gemma4_loop.data import collate
+
+    rows = []
+    for ex in examples[:limit]:
+        prefix = tok.apply_chat_template([{"role": "user", "content": ex.prompt}],
+                                         tokenize=False, add_generation_prompt=True)
+        full = tok(prefix + ex.answer, add_special_tokens=False).input_ids[:seq_len]
+        n_pre = min(len(tok(prefix, add_special_tokens=False).input_ids), len(full))
+        labels = [-100] * n_pre + full[n_pre:]
+        b = collate([{"input_ids": full, "labels": labels}], pad_token_id=tok.pad_token_id or 0)
+        dev = next(adapter.parameters()).device
+        for T in loops:
+            o = adapter(input_ids=b["input_ids"].to(dev), attention_mask=b["attention_mask"].to(dev),
+                        labels=b["labels"].to(dev), num_loops=T)
+            rows.append((T, float(o.loss)))
+    out = {}
+    for T in loops:
+        vals = [l for t, l in rows if t == T]
+        out[T] = sum(vals) / len(vals)
+    return out
+
+
+@torch.no_grad()
+def greedy(adapter, tok, prompt: str, loops: int, max_new: int = 160):
+    dev = next(adapter.parameters()).device
+    prefix = tok.apply_chat_template([{"role": "user", "content": prompt}],
+                                     tokenize=False, add_generation_prompt=True)
+    ids = tok(prefix, return_tensors="pt").input_ids.to(dev)
+    eos = {tok.eos_token_id, getattr(tok, "eos_token_id", None)}
+    t0 = time.time()
+    for _ in range(max_new):
+        o = adapter(input_ids=ids, num_loops=loops, return_logits=True)
+        nxt = int(o.logits[0, -1].argmax())
+        ids = torch.cat([ids, torch.tensor([[nxt]], device=dev)], dim=1)
+        if nxt in eos:
+            break
+    text = tok.decode(ids[0, ids.shape[1] - max_new:], skip_special_tokens=True)
+    dt = time.time() - t0
+    return text, (ids.shape[1] - (ids.shape[1] - max_new)) / dt
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run", default="runs/loop")
+    ap.add_argument("--model", default=None)
+    ap.add_argument("--limit", type=int, default=40)
+    ap.add_argument("--gen", type=int, default=4)
+    ap.add_argument("--loops", default="1,2,3")
+    ap.add_argument("--no-4bit", action="store_true")
+    args = ap.parse_args(argv)
+
+    loops = [int(x) for x in args.loops.split(",")]
+    adapter, tok, cfg, missing, unexpected = load_adapter(
+        Path(args.run), args.model, not args.no_4bit)
+    print(f"loaded {args.run}: loop {cfg['loop_start']}..{cfg['loop_end']}, T<={cfg['max_loops']}")
+    if missing:
+        print(f"WARNING missing keys: {len(missing)}")
+    if unexpected:
+        print(f"WARNING unexpected keys: {len(unexpected)}")
+
+    from gemma4_loop.data import build_examples
+
+    ex = build_examples(reasoning=120, general=0, seed=999)
+    losses = held_out_loss(adapter, tok, ex, loops, args.limit)
+    print("\nteacher-forced cross-entropy (lower is better):")
+    base = losses[1]
+    for T, v in losses.items():
+        print(f"  T={T}: {v:.4f}   delta vs T=1: {v - base:+.4f}")
+
+    prompts = [
+        "A store sells notebooks for $3 each and pens for $1.50 each. "
+        "Maya buys 4 notebooks and 6 pens. How much does she spend in total?",
+        "Three boxes contain 12, 7 and 19 marbles. I move 5 from the largest box "
+        "into the smallest, then double the middle box. How many marbles in total?",
+    ][: args.gen]
+    for p in prompts:
+        print(f"\n--- prompt: {p[:70]}...")
+        for T in loops:
+            text, tps = greedy(adapter, tok, p, T)
+            print(f"  [T={T}] {tps:.2f} tok/s  ->  {text.strip()[:220]}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
