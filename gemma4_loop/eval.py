@@ -38,7 +38,8 @@ def load_adapter(run: Path, model_id: str | None = None, use_4bit: bool = True, 
     missing, unexpected = adapter.load_state_dict(state, strict=False)
     # `core.N.layer.*` and `base.*` are frozen base weights -- deliberately
     # not saved, so their absence is expected.
-    missing = [k for k in missing if not (k.startswith("base.") or ".layer." in k)]
+    missing = [k for k in missing
+               if not (k.startswith(("base.", "lm.")) or ".layer." in k)]
     bridge_path = run / "bridge.pt"
     if bridge_path.exists():
         adapter.set_bridge(torch.load(bridge_path, map_location="cpu", weights_only=True))

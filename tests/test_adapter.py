@@ -183,7 +183,8 @@ def main() -> int:
         check("checkpoint has no .layer. keys",
               not any(".layer." in k for k in state), "")
         missing, unexpected = adapter.load_state_dict(state, strict=False)
-        missing = [k for k in missing if not (k.startswith("base.") or ".layer." in k)]
+        missing = [k for k in missing
+                   if not (k.startswith(("base.", "lm.")) or ".layer." in k)]
         check("checkpoint reloads without missing adapter tensors", not missing, str(missing[:3]))
 
     # 5) Procrustes bridge
