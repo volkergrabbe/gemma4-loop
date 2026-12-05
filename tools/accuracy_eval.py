@@ -22,9 +22,12 @@ from gemma4_loop.eval import greedy, load_adapter
 
 RUN = sys.argv[1] if len(sys.argv) > 1 else "runs/native300"
 LIMIT = 40
+MODE_SEL = ""
 for a in sys.argv[2:]:
     if a.startswith("--limit"):
         LIMIT = int(a.split("=", 1)[1]) if "=" in a else int(sys.argv[sys.argv.index(a) + 1])
+    if a.startswith("--modes"):
+        MODE_SEL = a.split("=", 1)[1] if "=" in a else sys.argv[sys.argv.index(a) + 1]
 MODEL = "/home/administrator/models/gemma-4-12B-it"
 MAX_NEW = 200
 
@@ -47,12 +50,17 @@ def extract(text: str):
     return norm_num(m[-1]) if m else None
 
 
-MODES: list[tuple[str, dict]] = [
-    ("T1", dict(loops=1)),
-    ("T2", dict(loops=2)),
-    ("T3", dict(loops=3)),
-    ("T3ens", dict(loops=3, ensemble_base=True)),
-]
+_ALL_MODES: dict[str, dict] = {
+    "T1": dict(loops=1),
+    "T2": dict(loops=2),
+    "T3": dict(loops=3),
+    "T3ens": dict(loops=3, ensemble_base=True),
+    "T3normlast": dict(loops=3, loop_norm_mode="last"),
+}
+if MODE_SEL:
+    MODES: list[tuple[str, dict]] = [(m, _ALL_MODES[m]) for m in MODE_SEL.split(",") if m in _ALL_MODES]
+else:
+    MODES = [(m, kw) for m, kw in _ALL_MODES.items() if m != "T3normlast"]
 
 adapter, tok, cfg, _, _ = load_adapter(Path(RUN), MODEL, use_4bit=True)
 ex = _gsm8k(LIMIT, split="test")
@@ -77,7 +85,8 @@ for label, v in results.items():
     summary[label] = {"correct": sum(v), "n": len(v), "accuracy": acc}
     print(f"  {label:6s}: {sum(v):3d}/{len(v)}  {acc:6.1%}")
 
-out = Path(RUN) / "accuracy_gsm8k.json"
+suffix = "_" + MODE_SEL.replace(",", "-") if MODE_SEL else ""
+out = Path(RUN) / f"accuracy_gsm8k{suffix}.json"
 out.write_text(json.dumps(
     {"config": {"run": RUN, "limit": len(ex), "split": "test", "max_new": MAX_NEW},
      "summary": summary,
