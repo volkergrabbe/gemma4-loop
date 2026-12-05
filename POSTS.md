@@ -19,19 +19,17 @@ Stand 05.12.2026, mit Messwerten. Quellen:
 
 ![Architektur: Prelude 0-23, Loop-Kern 24-35, Coda 36-47](bilder/loop_quadrat.png)
 
-Ich habe Gemma 4 12B beigebracht, denselben Block zweimal zu laufen. Dann habe ich gemessen, ob sich das lohnt — und die Antwort ist unbequem.
+Ich habe Gemma 4 12B beigebracht, denselben Block zweimal zu laufen. Ob sich das lohnt, habe ich gemessen — die Antwort ist ein halbes Ja.
 
-Das Setup: Layer 24–35 laufen T-mal (T ≤ 3), Basis eingefroren, 1,49 Mio. trainierbare Parameter, also 0,012 % des Modells. Eine orthogonale Procrustes-Brücke verbiegt den Rücksprung, weil Loop-Ausgang und Loop-Eingang bei Gemma 4 fast im rechten Winkel zueinander liegen (cos 0,10 → 0,73 nach der Brücke, 0 Gradientenschritte). Gelaufen auf einer RTX 4070 mit 12 GB, QLoRA 4-bit.
+Setup: Layer 24–35 laufen T-mal, Basis eingefroren, 1,49 Mio. trainierbare Parameter (0,012 %), QLoRA 4-bit auf einer RTX 4070 mit 12 GB. Eine orthogonale Procrustes-Brücke hebt die Übereinstimmung von Loop-Ausgang und -Eingang von cos 0,10 auf 0,73, ohne einen Gradientenschritt.
 
-Gemessen auf 24 GSM8K-Test-Beispielen, die das Modell nie gesehen hat:
-- T=1 ist bit-identisch zum Original, Cross-Entropy +0,2 %
-- T=2: 2,34 → 1,33 (−43 %)
-- T=3: 2,34 → 1,30 (−45 %)
-- in allen 24 Beispielen war T≥2 besser als das Original
+Was es bringt, auf 24 GSM8K-Testaufgaben, die das Modell nie gesehen hat: Cross-Entropy 2,34 → 1,30 bei T=3 (−45 %), in allen 24 Aufgaben besser als das Original. T=1 bleibt bit-identisch (+0,2 %), kaputt gehen kann also nichts.
 
-Klingt nach einem klaren Ja. Ist es nicht. Die freie Generierung bricht ab T=3 in Wiederholungsschleifen, T=2 liefert die richtige Antwort und fängt danach an zu wiederholen. Dazu 8,3 / 6,4 / 5,1 tok/s, weil es noch keinen KV-Cache gibt.
+Was es kostet: 35 Minuten Training, 39 % langsamer (8,3 → 5,1 tok/s, kein KV-Cache), und die freie Generierung bricht ab T=3 in Wiederholungsschleifen. T=2 gibt die richtige Antwort und wiederholt danach.
 
-Verdikt: als Messergebnis lohnt es sich, als Werkzeug noch nicht.
+Ein Detail, das ich noch nicht erklären kann: das Loop-Gate blieb über 300 Schritte bei 0,002, trotz 20-facher Lernrate. Der Gewinn kommt also aus den Residual-Adaptern, nicht aus dem Gate.
+
+Verdikt: als Messergebnis ja, als Werkzeug noch nicht. Der nächste sinnvolle Schritt ist der Cache, nicht mehr Training.
 
 Code, Rohdaten und die Stellen, an denen ich mich selbst korrigiert habe: github.com/volkergrabbe/gemma4-loop
 
@@ -45,7 +43,7 @@ Code, Rohdaten und die Stellen, an denen ich mich selbst korrigiert habe: github
 
 ![Architektur quer](bilder/loop_quer.png)
 
-Gemma 4 12B auf 12 GB: mittlerer Block 2–3× laufen. CE auf GSM8K-Test 2,34 → 1,30 (−45 %), 1,49 Mio. Parameter, T=1 bit-identisch. Aber: ab T=3 Wiederholungsschleifen. Lohnt sich als Experiment, noch nicht als Werkzeug. github.com/volkergrabbe/gemma4-loop
+Gemma 4 12B auf 12 GB: Block 2–3× laufen. CE auf GSM8K-Test 2,34 → 1,30 (−45 %), 1,49 Mio. Parameter. Kostet 39 % Tempo, ab T=3 Wiederholungsschleifen. Lohnt sich als Experiment, nicht als Werkzeug. github.com/volkergrabbe/gemma4-loop
 
 ---
 
@@ -53,13 +51,13 @@ Gemma 4 12B auf 12 GB: mittlerer Block 2–3× laufen. CE auf GSM8K-Test 2,34 �
 
 ![Architektur](bilder/loop_quadrat.png)
 
-Ich habe Gemma 4 12B beigebracht, denselben Block mehrmals zu laufen: die Layer 24 bis 35, zwei- oder dreimal statt einmal. Die Basis bleibt eingefroren, trainiert werden 1,49 Millionen Parameter — 0,012 Prozent des Modells. Gelaufen ist das in 4 Bit auf einer RTX 4070 mit 12 GB.
+Ich habe Gemma 4 12B beigebracht, denselben Block mehrmals zu laufen: Layer 24 bis 35, zwei- oder dreimal statt einmal. Die Basis bleibt eingefroren, trainiert werden 1,49 Millionen Parameter — 0,012 Prozent des Modells, in 4 Bit auf einer RTX 4070 mit 12 GB.
 
-Der Haken war nicht das Training, sondern die Geometrie: der Zustand, der aus dem Block herauskommt, passt nicht zu dem, der hineingeht, beide liegen fast im rechten Winkel. Eine Drehung, in einem Schritt ausgerechnet, hebt die Übereinstimmung von 0,10 auf 0,73.
+Der Haken war die Geometrie: der Zustand, der aus dem Block herauskommt, passt nicht zu dem, der hineingeht, beide liegen fast im rechten Winkel. Eine Drehung, in einem Schritt ausgerechnet, hebt die Übereinstimmung von 0,10 auf 0,73.
 
-Dann die Frage, ob es sich lohnt. Auf 24 Testaufgaben, die das Modell nie gesehen hat: Cross-Entropy fällt von 2,34 auf 1,30, also 45 Prozent besser, und zwar in allen 24 Aufgaben. Klingt gut, ist es aber nur halb: die freie Generierung fängt ab dem dritten Durchlauf an, sich zu wiederholen. Zwei Durchläufe geben die richtige Antwort und wiederholen danach. Dazu 8,3, 6,4 und 5,1 Tokens pro Sekunde.
+Und dann die Frage, ob es sich lohnt. Auf 24 Testaufgaben, die das Modell nie gesehen hat, fällt die Cross-Entropy von 2,34 auf 1,30 — 45 Prozent besser, in allen 24 Aufgaben. Das klingt nach einem klaren Ja. Es ist ein halbes: 35 Minuten Training und 39 Prozent weniger Tempo, und die freie Generierung fängt ab dem dritten Durchlauf an, sich zu wiederholen.
 
-Mein Fazit: als Experiment lohnt es sich, als Werkzeug noch nicht. Der nächste Schritt ist ein Cache, damit nicht jedes Token das ganze Modell neu rechnet.
+Fazit: als Experiment lohnt es sich, als Werkzeug noch nicht. Der nächste Schritt ist ein Cache, nicht mehr Training.
 
 Code und Rohdaten: github.com/volkergrabbe/gemma4-loop
 

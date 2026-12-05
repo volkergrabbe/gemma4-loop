@@ -73,7 +73,18 @@ def held_out_loss(adapter, tok, examples, loops: list[int], limit: int, seq_len:
 
 
 @torch.no_grad()
-def greedy(adapter, tok, prompt: str, loops: int, max_new: int = 96):
+def greedy(adapter, tok, prompt: str, loops: int, max_new: int = 96,
+           ensemble_base: bool = False, loop_norm_mode: str = "every",
+           rep_cutoff: bool = True):
+    """Greedy decoding with full re-forward (no KV cache).
+
+    ensemble_base: average the looped logits with the T=1 (stock) logits at
+        every step -- an inference-only depth ensemble that anchors the
+        distribution when deep passes drift (T=3 degeneration).
+    loop_norm_mode: passed through to the adapter ("every" = trained behaviour).
+    rep_cutoff: stop when the tail 16-token window has repeated 3x (degenerate
+        loops would otherwise burn the full budget).
+    """
     dev = next(adapter.parameters()).device
     from gemma4_loop.data import render_prompt
 
@@ -82,16 +93,27 @@ def greedy(adapter, tok, prompt: str, loops: int, max_new: int = 96):
     # native turn close + eos both end the generation
     tc = tok.convert_tokens_to_ids("<turn|>")
     eos = {i for i in (getattr(tok, "eos_token_id", None), tc) if i is not None and i >= 0}
+    gen: list[int] = []
     t0 = time.time()
     for _ in range(max_new):
-        o = adapter(input_ids=ids, num_loops=loops, return_logits=True)
-        nxt = int(o.logits[0, -1].argmax())
+        o = adapter(input_ids=ids, num_loops=loops, return_logits=True,
+                    loop_norm_mode=loop_norm_mode)
+        logits = o.logits[0, -1]
+        if ensemble_base and loops > 1:
+            o1 = adapter(input_ids=ids, num_loops=1, return_logits=True)
+            logits = (logits + o1.logits[0, -1]) / 2
+        nxt = int(logits.argmax())
+        gen.append(nxt)
         ids = torch.cat([ids, torch.tensor([[nxt]], device=dev)], dim=1)
         if nxt in eos:
             break
-    text = tok.decode(ids[0, ids.shape[1] - max_new:], skip_special_tokens=True)
+        if rep_cutoff and len(gen) >= 48 and len(gen) % 16 == 0:
+            tail = tuple(gen[-16:])
+            if sum(1 for i in range(0, len(gen) - 15) if tuple(gen[i:i+16]) == tail) >= 3:
+                break
+    text = tok.decode(gen, skip_special_tokens=True)
     dt = time.time() - t0
-    return text, (ids.shape[1] - (ids.shape[1] - max_new)) / dt
+    return text, (len(gen) / dt if dt > 0 else 0.0)
 
 
 def main(argv=None) -> int:

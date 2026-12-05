@@ -235,7 +235,12 @@ class Gemma4LoopAdapter(nn.Module):
         num_loops: int = 1,
         return_logits: bool = True,
         return_hidden: bool = False,
+        loop_norm_mode: str = "every",
     ) -> LoopOutput:
+        """loop_norm_mode: "every" (training behaviour, unchanged) or "last"
+        (apply loop_norm only at the final extra pass -- inference diagnostic;
+        with the tiny loop gates, "last" makes T=3 nearly coincide with T=2 and
+        isolates whether the double norm application breaks generation)."""
         if num_loops < 1 or num_loops > self.max_loops:
             raise ValueError(f"num_loops must be 1..{self.max_loops}, got {num_loops}")
         emb = self._embed(input_ids, inputs_embeds)
@@ -273,7 +278,8 @@ class Gemma4LoopAdapter(nn.Module):
             g = torch.tanh(self.loop_gates[t]).to(h.dtype)
             gates[f"loop_gate_{t}"] = float(torch.tanh(self.loop_gates[t]).item())
             h = residual + g * (x - residual)
-            h = self.loop_norm(h)
+            if loop_norm_mode == "every" or t == num_loops - 1:
+                h = self.loop_norm(h)
 
         for i in range(self.loop_end, self.n_layers):
             h = self._run_layer(i, h, ctx)
