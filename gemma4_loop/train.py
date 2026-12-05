@@ -47,7 +47,22 @@ def load_base(model_id: str, use_4bit: bool, dtype=torch.bfloat16):
         kwargs["device_map"] = {"": 0} if torch.cuda.is_available() else None
 
     model = Gemma4UnifiedForConditionalGeneration.from_pretrained(model_id, **kwargs)
-    tok = AutoProcessor.from_pretrained(model_id).tokenizer
+    try:
+        tok = AutoProcessor.from_pretrained(model_id).tokenizer
+    except Exception:
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(model_id)
+    if not getattr(tok, "chat_template", None):
+        # the checkpoint ships chat_template.jinja as a separate file
+        from pathlib import Path
+
+        for cand in (Path(model_id) / "chat_template.jinja",):
+            if cand.exists():
+                tok.chat_template = cand.read_text()
+                break
+    if not getattr(tok, "chat_template", None):
+        raise RuntimeError(f"no chat template found for {model_id}")
     return model, tok
 
 
@@ -81,6 +96,11 @@ def main(argv=None) -> int:
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--lr", type=float, default=5e-4)
     ap.add_argument("--weight-decay", type=float, default=0.0)
+    ap.add_argument("--gate-lr-mult", type=float, default=20.0,
+                    help="LR multiplier for the gate group (loop_gates, step_embeddings, "
+                         "loop_norm, input_norm). A tanh(0)-initialised scalar gate needs a "
+                         "much higher LR than the low-rank path to open within a few hundred "
+                         "steps; at 1x the first 300-step pilot left it at ~0.004.")
     ap.add_argument("--loop-start", type=int, default=24)
     ap.add_argument("--loop-end", type=int, default=36)
     ap.add_argument("--max-loops", type=int, default=3)
@@ -137,8 +157,6 @@ def main(argv=None) -> int:
     # gradient checkpointing keeps the activation footprint flat across passes
     try:
         adapter.lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-        if hasattr(adapter.base, "enable_input_require_grads"):
-            adapter.base.enable_input_require_grads()
         log("gradient checkpointing: on")
     except Exception as e:  # pragma: no cover
         log(f"gradient checkpointing unavailable: {e}")
@@ -172,11 +190,29 @@ def main(argv=None) -> int:
         log(f"  bridge: cos {stats['cos_before']:.4f} -> {stats['cos_after']:.4f} "
             f"over {stats['n']} rows")
         torch.save({k: v for k, v in adapter.bridge.items()}, out / "bridge.pt")
+    # NB: do *not* call base.eval() here. GradientCheckpointingLayer skips
+    # checkpointing outside training mode, which multiplies activation memory by
+    # the number of layers. The base has attention_dropout=0, so train mode is
+    # behaviourally identical and keeps checkpointing active.
     adapter.train()
-    adapter.base.eval()
+    gc_on = [bool(getattr(l, "gradient_checkpointing", False)) for l in adapter.lm.layers[:3]]
+    log(f"layer gradient_checkpointing flags: {gc_on}  training={adapter.lm.training}")
 
-    opt = torch.optim.AdamW(adapter.trainable_parameters(), lr=args.lr,
-                            weight_decay=args.weight_decay, betas=(0.9, 0.95))
+    # Two param groups: the low-rank core path learns fine at the base LR, but the
+    # loop machinery (gates, step embeddings, pass norms) starts at identity/zero
+    # and needs a much higher LR to open within a pilot budget.
+    boosted_top = {"loop_gates", "step_embeddings", "loop_norm", "input_norm"}
+    main_p, gate_p = [], []
+    for name, p in adapter.named_parameters():
+        if not p.requires_grad:
+            continue
+        (gate_p if name.split(".")[0] in boosted_top else main_p).append(p)
+    gate_lr = args.lr * args.gate_lr_mult
+    opt = torch.optim.AdamW(
+        [{"params": main_p, "lr": args.lr}, {"params": gate_p, "lr": gate_lr}],
+        weight_decay=args.weight_decay, betas=(0.9, 0.95))
+    log(f"optimizer: {len(main_p)} core tensors @ {args.lr}, "
+        f"{len(gate_p)} gate-group tensors @ {gate_lr}")
     history = []
 
     def get_batch(i):
@@ -203,12 +239,12 @@ def main(argv=None) -> int:
             if args.mode == "sum":
                 loss = 0.0
                 for T, w in ((1, 0.3), (2, 0.7)):
-                    o = adapter(input_ids=ids, attention_mask=mask, labels=labels, num_loops=T)
+                    o = adapter(input_ids=ids, attention_mask=mask, labels=labels, num_loops=T, return_logits=False)
                     loss = loss + w * o.loss
                     step_losses[f"T{T}"] = float(o.loss)
             else:
                 T = random.choice([1, 2, args.max_loops])
-                o = adapter(input_ids=ids, attention_mask=mask, labels=labels, num_loops=T)
+                o = adapter(input_ids=ids, attention_mask=mask, labels=labels, num_loops=T, return_logits=False)
                 loss = o.loss
                 step_losses[f"T{T}"] = float(o.loss)
             (loss / args.grad_accum).backward()
@@ -217,9 +253,9 @@ def main(argv=None) -> int:
 
         if step % 5 == 0 or step == 1:
             g = float(torch.tanh(adapter.loop_gates[1]).item())
-            lp = [float(m.pass_gate[1].item()) for m in adapter.lora_modules[:1]]
+            lg = float(adapter.core[0].gate[1].item())
             log(f"step {step}/{args.steps}  loss {step_losses}  gate1 {g:+.4f}  "
-                f"lora_gate1 {lp[0]:+.4f}  {time.time() - t0:.1f}s")
+                f"layer_gate1 {lg:+.4f}  {time.time() - t0:.1f}s")
             history.append({"step": step, **step_losses, "gate1": g})
             (out / "history.json").write_text(json.dumps(history, indent=2))
         if step % 50 == 0:
@@ -231,9 +267,13 @@ def main(argv=None) -> int:
 
 
 def save(adapter, out: Path, args):
+    # Prefix match, NOT substring: "up"/"down" would also hit the base model's
+    # up_proj/down_proj weights and blow the file up to ~1.5 GB.
+    # ".layer." must ALSO be excluded: CoreLayer wraps the frozen base layer as
+    # `self.layer`, so `core.0.layer.*` are the base model's own weights.
+    prefixes = ("step_embeddings", "loop_gates", "loop_norm", "input_norm", "core.", "_bridge_")
     state = {k: v.detach().cpu() for k, v in adapter.state_dict().items()
-             if any(p in k for p in ("step_embeddings", "loop_gates", "loop_norm", "input_norm",
-                                     "lora_A", "lora_B", "pass_gate", "_bridge_"))}
+             if k.startswith(prefixes) and ".layer." not in k}
     torch.save(state, out / "adapter.pt")
     (out / "adapter_config.json").write_text(json.dumps({
         "loop_start": args.loop_start, "loop_end": args.loop_end, "max_loops": args.max_loops,

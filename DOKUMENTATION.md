@@ -87,11 +87,64 @@ Trainierbar:
 | `step_embeddings[max_loops, 3840]` | sagt dem Kern, in welchem Pass er läuft (zero-init) |
 | `loop_gates[max_loops]` | Stärke des gated residual, startet 0 → `T>1` ohne Effekt |
 | `input_norm`, `loop_norm` | RMSNorm vor/nach dem Pass |
-| LoRA `r=16, α=32` auf `q/k/v/o` der 12 Kern-Layer | pass-konditioniert (`pass_gate` startet 1,0; `lora_B` zero-init) |
+| `CoreLayer` pro Kern-Layer: `down[16,3840]`, `up[3840,16]`, `gate[max_loops]` | checkpoint-sicherer Low-Rank-Adapter (`up` zero-init, `gate` startet 1,0) |
 | Procrustes-Buffer `R` | nicht-trainierbar, aus Kalibrierdaten |
 
-`v_proj` fehlt bei globalen Layern (`attention_k_eq_v=True`) — der Wrapper
-überspringt sie automatisch.
+**Warum kein LoRA auf `q/k/v/o`?** Ein erster Versuch wrap­pte die Projektionen und
+steuerte den Pass über ein `_pass_idx`-Attribut. Gradient-Checkpointing rechnet den
+Forward im Backward aber erneut aus — und das Attribut ist dann zurückgesetzt. Der
+recomputed Graph ist ein anderer als der originale
+(`CheckpointError: 68 vs. 50 gespeicherte Tensoren`). `CoreLayer` übergibt den
+Pass-Index als **explizites Argument** der gecheckpointeten Funktion; damit ist er
+im Graph gespeichert und beim Replay korrekt. Der Layer selbst bleibt unangetastet,
+`v_proj`-Sonderfälle (`attention_k_eq_v`) entfallen.
+
+## Fünf Blocker, die erst auf der echten Hardware auftraten
+
+| # | Symptom | Ursache | Fix |
+|---|---|---|---|
+| 1 | Server nach 10 s wieder da, OOM beim Laden | `llama-fast.service` ist eine systemd-Unit; `pkill` wird sofort ersetzt | `systemctl stop/start` + Trap auf EXIT/INT/TERM |
+| 2 | 11,16 GiB statt ~0,5 GiB Aktivierungen | `adapter.base.eval()` — `GradientCheckpointingLayer` überspringt Checkpointing außerhalb des Trainingsmodus | `base.eval()` entfernt (Dropout ist ohnehin 0) |
+| 3 | OOM beim ersten Step | Vokabel-Head: 512 × 262.144 Logits in float32 ≈ 1,6 GiB | Loss nur auf den überwachten Positionen (`_loss_from_hidden`), per Test `\|Δ\| = 0.0` gegen den vollen Pfad |
+| 4 | `CheckpointError` im Backward | `_pass_idx` als Python-Zustand | siehe oben, `CoreLayer` |
+| 5 | `RuntimeError: Only Tensors of floating point ... can require gradients` | `next(param).dtype` ist bei bitsandbytes-4-Bit **uint8** (gepackte Gewichte) | Dtype aus `embed_tokens.weight` |
+
+## Der teuerste Fehler: fehlendes Chat-Template
+
+Der erste Pilot über 300 Steps lief fehlerfrei durch und hat **nichts gelernt**. Die
+Loss-Kurve blieb über alle 300 Steps flach zwischen 1,3 und 8,2 (Mittel ~4,4), `gate1`
+bewegte sich von −0,0005 auf −0,0012.
+
+Ursache: `tokenizer.chat_template` war `None`, weil `chat_template.jinja` beim
+Modelldownload nicht mitgeholt wurde. Der Datensatz fiel still auf
+`"User: …\n\nAssistant: "` zurück — ein Format, das das Modell nie gesehen hat.
+Ein 12B-Instruct-Modell kann auf fremdem Prompt-Format nicht besser als raten, also
+steht die CE bei ~4,4 und kein Adapter kann daran etwas ändern.
+
+Mit korrektem Template (`<|turn>user … <turn|><|turn>model …`) startete der zweite
+Lauf sofort bei **1,58** und fiel innerhalb von 30 Steps auf **1,28**.
+
+Zwei Konsequenzen, beide dauerhaft im Code:
+
+- `load_base` lädt `chat_template.jinja` aus dem Modellverzeichnis, wenn der Tokenizer
+  keins mitbringt, und wirft sonst `RuntimeError`.
+- `ChatSFTDataset._render` **rät nicht mehr**. Fehlt das Template, bricht das Training
+  mit einer klaren Meldung ab, statt 40 Minuten GPU-Zeit zu verbrennen.
+
+Lehre: bei jedem neuen Checkpoint zuerst das gerenderte Prompt ausgeben und ansehen,
+bevor ein Fenster gestartet wird.
+
+## Gemessene Brücke am echten 12B
+
+Kalibrierung über 1.590 Token-Positionen aus GSM8K/Alpaca:
+
+```
+bridge: cos 0.0785 -> 0.7637   (1590 rows)
+```
+
+Das bestätigt die 31B-Studie am 12B: Loop-Eintritt und -Austritt stehen mit
+cos ≈ 0,08 nahezu orthogonal (≈ 85°). Ohne Brücke würde das Gate gegen eine
+orthogonale Rückkopplung lernen.
 
 ## Test-Stand
 

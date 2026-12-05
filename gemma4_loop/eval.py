@@ -36,6 +36,9 @@ def load_adapter(run: Path, model_id: str | None = None, use_4bit: bool = True, 
     )
     state = torch.load(run / "adapter.pt", map_location="cpu", weights_only=True)
     missing, unexpected = adapter.load_state_dict(state, strict=False)
+    # `core.N.layer.*` are the frozen base weights living inside CoreLayer --
+    # they are deliberately NOT saved, so their absence is expected.
+    missing = [k for k in missing if ".layer." not in k]
     bridge_path = run / "bridge.pt"
     if bridge_path.exists():
         adapter.set_bridge(torch.load(bridge_path, map_location="cpu", weights_only=True))
@@ -57,9 +60,11 @@ def held_out_loss(adapter, tok, examples, loops: list[int], limit: int, seq_len:
         b = collate([{"input_ids": full, "labels": labels}], pad_token_id=tok.pad_token_id or 0)
         dev = next(adapter.parameters()).device
         for T in loops:
+            # return_logits=False -> memory-efficient loss path (supervised
+            # positions only); identical value, a fraction of the VRAM.
             o = adapter(input_ids=b["input_ids"].to(dev), attention_mask=b["attention_mask"].to(dev),
-                        labels=b["labels"].to(dev), num_loops=T)
-            rows.append((T, float(o.loss)))
+                        labels=b["labels"].to(dev), num_loops=T, return_logits=False)
+            rows.append((T, float(o.loss.detach())))
     out = {}
     for T in loops:
         vals = [l for t, l in rows if t == T]
@@ -68,7 +73,7 @@ def held_out_loss(adapter, tok, examples, loops: list[int], limit: int, seq_len:
 
 
 @torch.no_grad()
-def greedy(adapter, tok, prompt: str, loops: int, max_new: int = 160):
+def greedy(adapter, tok, prompt: str, loops: int, max_new: int = 96):
     dev = next(adapter.parameters()).device
     prefix = tok.apply_chat_template([{"role": "user", "content": prompt}],
                                      tokenize=False, add_generation_prompt=True)
@@ -91,7 +96,8 @@ def main(argv=None) -> int:
     ap.add_argument("--run", default="runs/loop")
     ap.add_argument("--model", default=None)
     ap.add_argument("--limit", type=int, default=40)
-    ap.add_argument("--gen", type=int, default=4)
+    ap.add_argument("--gen", type=int, default=2)
+    ap.add_argument("--max-new", type=int, default=96)
     ap.add_argument("--loops", default="1,2,3")
     ap.add_argument("--no-4bit", action="store_true")
     args = ap.parse_args(argv)
@@ -123,7 +129,7 @@ def main(argv=None) -> int:
     for p in prompts:
         print(f"\n--- prompt: {p[:70]}...")
         for T in loops:
-            text, tps = greedy(adapter, tok, p, T)
+            text, tps = greedy(adapter, tok, p, T, max_new=args.max_new)
             print(f"  [T={T}] {tps:.2f} tok/s  ->  {text.strip()[:220]}")
     return 0
 

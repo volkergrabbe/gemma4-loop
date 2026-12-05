@@ -34,42 +34,47 @@ from transformers.models.gemma4_unified.modeling_gemma4_unified import Gemma4Uni
 from .procrustes import apply_bridge, fit_orthogonal_bridge
 
 
-class LoRALinear(nn.Module):
-    """Frozen linear + low-rank delta, scaled by a per-pass gate.
+class CoreLayer(nn.Module):
+    """One looped decoder layer + a checkpoint-safe low-rank residual adapter.
 
-    `lora_B` is zero-initialised, so the delta is exactly 0 until trained.
-    `pass_gate[0]` is never used (pass 0 is the unmodified path).
+    Why not LoRA on q/k/v/o? Because gradient checkpointing re-runs the forward
+    during backward, and a per-module `pass_idx` attribute is *not* restored for
+    that re-run -- the recomputed graph then differs from the original one
+    ("different number of tensors was saved during forward and recomputation").
+    Here the pass index is an explicit argument of the checkpointed function, so
+    torch saves and replays it correctly, and the layer itself stays untouched.
     """
 
-    def __init__(self, base: nn.Module, r: int, alpha: float, max_loops: int):
+    def __init__(self, layer: nn.Module, hidden: int, r: int, alpha: float, max_loops: int,
+                 dtype: torch.dtype = torch.float32, device=None):
         super().__init__()
-        if not hasattr(base, "in_features") or not hasattr(base, "out_features"):
-            raise TypeError(f"unsupported base layer for LoRA: {type(base)}")
-        self.base = base
-        for p in self.base.parameters():
+        self.layer = layer
+        for p in self.layer.parameters():
             p.requires_grad_(False)
-        self.in_features = base.in_features
-        self.out_features = base.out_features
+        # the wrapper owns checkpointing for this layer
+        self.layer.gradient_checkpointing = False
+        dt = dtype
+        dev = device if device is not None else next(layer.parameters()).device
+        self.down = nn.Linear(hidden, r, bias=False, device=dev, dtype=dt)
+        self.up = nn.Linear(r, hidden, bias=False, device=dev, dtype=dt)
+        nn.init.normal_(self.down.weight, std=1.0 / math.sqrt(hidden))
+        nn.init.zeros_(self.up.weight)  # delta == 0 at init
         self.scaling = alpha / r
-        dev = base.weight.device
-        dt = base.weight.dtype if base.weight.dtype.is_floating_point else torch.bfloat16
-        self.lora_A = nn.Parameter(torch.zeros(r, self.in_features, device=dev, dtype=dt))
-        self.lora_B = nn.Parameter(torch.zeros(self.out_features, r, device=dev, dtype=dt))
-        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
-        # Raw per-pass multiplier, initialised at 1.0. The delta is still exactly
-        # zero at init because `lora_B` is zero -- but unlike tanh(0)=0 this keeps
-        # the gradient flowing into `lora_B` on the very first step.
-        self.pass_gate = nn.Parameter(torch.ones(max_loops, device=dev, dtype=torch.float32))
-        self._pass_idx = 0
+        self.gate = nn.Parameter(torch.ones(max_loops, device=dev, dtype=torch.float32))
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.base(x)
-        t = self._pass_idx
-        if t == 0:
+    def _inner(self, h: torch.Tensor, pass_idx: int, **layer_kwargs):
+        out = self.layer(h, **layer_kwargs)
+        if pass_idx == 0:
             return out
-        g = self.pass_gate[t].to(x.dtype)
-        delta = ((x.to(self.lora_A.dtype) @ self.lora_A.T) @ self.lora_B.T) * self.scaling
-        return out + g * delta.to(out.dtype)
+        delta = self.up(self.down(h)) * self.scaling
+        return out + self.gate[pass_idx].to(out.dtype) * delta.to(out.dtype)
+
+    def forward(self, h: torch.Tensor, pass_idx: int = 0, **layer_kwargs):
+        if self.training:
+            import torch.utils.checkpoint as cp
+
+            return cp.checkpoint(self._inner, h, pass_idx, use_reentrant=False, **layer_kwargs)
+        return self._inner(h, pass_idx, **layer_kwargs)
 
 
 @dataclass
@@ -129,8 +134,11 @@ class Gemma4LoopAdapter(nn.Module):
             p.requires_grad_(False)
 
         hidden = cfg.hidden_size
-        dev = next(self.base.parameters()).device
-        dt = next(self.base.parameters()).dtype
+        # NB: with bitsandbytes 4-bit the first parameter is a packed uint8 tensor,
+        # so its dtype must never be reused for new nn.Linear/RMSNorm modules.
+        emb_w = self.lm.embed_tokens.weight
+        dev = emb_w.device
+        dt = emb_w.dtype if emb_w.dtype.is_floating_point else torch.bfloat16
 
         # per-pass step embedding (pass 0 unused -> zero-init keeps T=1 exact)
         self.step_embeddings = nn.Parameter(torch.zeros(max_loops, hidden, device=dev, dtype=torch.float32))
@@ -139,33 +147,18 @@ class Gemma4LoopAdapter(nn.Module):
         self.loop_norm = Gemma4UnifiedRMSNorm(hidden, eps=cfg.rms_norm_eps).to(device=dev, dtype=dt)
         self.input_norm = Gemma4UnifiedRMSNorm(hidden, eps=cfg.rms_norm_eps).to(device=dev, dtype=dt)
 
-        # pass-conditioned LoRA on the core attention projections
-        self.lora_modules: list[LoRALinear] = []
-        for il in range(loop_start, loop_end):
-            attn = self.lm.layers[il].self_attn
-            for name in lora_targets:
-                cur = getattr(attn, name, None)
-                if cur is None or isinstance(cur, LoRALinear):
-                    continue
-                wrapped = LoRALinear(cur, lora_r, lora_alpha, max_loops).to(device=dev)
-                setattr(attn, name, wrapped)
-                self.lora_modules.append(wrapped)
+        # checkpoint-safe low-rank adapter on each looped layer
+        self.core = nn.ModuleList([
+            CoreLayer(self.lm.layers[il], hidden, lora_r, lora_alpha, max_loops,
+                      dtype=dt, device=dev)
+            for il in range(loop_start, loop_end)
+        ])
 
         self.register_buffer("_bridge_R", None, persistent=True)
         self.register_buffer("_bridge_mu_in", None, persistent=True)
         self.register_buffer("_bridge_mu_out", None, persistent=True)
 
     # ---------------------------------------------------------------- helpers
-    @contextlib.contextmanager
-    def _pass_ctx(self, t: int):
-        for m in self.lora_modules:
-            m._pass_idx = t
-        try:
-            yield
-        finally:
-            for m in self.lora_modules:
-                m._pass_idx = 0
-
     @property
     def bridge(self) -> dict[str, torch.Tensor] | None:
         if self._bridge_R is None:
@@ -219,17 +212,19 @@ class Gemma4LoopAdapter(nn.Module):
         pos = {lt: lm.rotary_emb(inputs_embeds, position_ids, lt) for lt in lm.unique_layer_types}
         return position_ids, masks, pos
 
-    def _run_layer(self, i: int, h: torch.Tensor, ctx) -> torch.Tensor:
+    def _run_layer(self, i: int, h: torch.Tensor, ctx, pass_idx: int | None = None) -> torch.Tensor:
         position_ids, masks, pos, skv = ctx
         lt = self.lm.config.layer_types[i]
-        return self.lm.layers[i](
-            h,
+        kwargs = dict(
             shared_kv_states=skv,
             position_embeddings=pos[lt],
             attention_mask=masks[lt],
             position_ids=position_ids,
             cache=None,
         )
+        if pass_idx is None:
+            return self.lm.layers[i](h, **kwargs)
+        return self.core[i - self.loop_start](h, pass_idx=pass_idx, **kwargs)
 
     def forward(
         self,
@@ -244,6 +239,13 @@ class Gemma4LoopAdapter(nn.Module):
         if num_loops < 1 or num_loops > self.max_loops:
             raise ValueError(f"num_loops must be 1..{self.max_loops}, got {num_loops}")
         emb = self._embed(input_ids, inputs_embeds)
+        # The frozen base means the embedding output would not require grad, and
+        # gradient checkpointing then refuses to store anything (and drops the
+        # adapter gradients). Anchoring the graph here is the standard fix;
+        # transformers' own enable_input_require_grads() tries the same thing but
+        # calls requires_grad_(True) on the integer input_ids in 5.26.
+        if self.training and not emb.requires_grad:
+            emb = emb.requires_grad_(True)
         position_ids, masks, pos = self._prep(emb, attention_mask)
         skv = KVSharingDict()
         ctx = (position_ids, masks, pos, skv)
@@ -255,7 +257,7 @@ class Gemma4LoopAdapter(nn.Module):
         # ---- pass 0: the unmodified core ----
         anchor = h
         for i in range(self.loop_start, self.loop_end):
-            h = self._run_layer(i, h, ctx)
+            h = self._run_layer(i, h, ctx, pass_idx=0)
         h_in0, h_out0 = anchor, h
 
         # ---- extra passes ----
@@ -264,9 +266,8 @@ class Gemma4LoopAdapter(nn.Module):
             residual = h
             step = self.step_embeddings[t].to(h.dtype).view(1, 1, -1)
             x = self.input_norm(h + step)
-            with self._pass_ctx(t):
-                for i in range(self.loop_start, self.loop_end):
-                    x = self._run_layer(i, x, ctx)
+            for i in range(self.loop_start, self.loop_end):
+                x = self._run_layer(i, x, ctx, pass_idx=t)
             if self.use_bridge and self._bridge_R is not None:
                 x = apply_bridge(x, self.bridge)
             g = torch.tanh(self.loop_gates[t]).to(h.dtype)
@@ -283,6 +284,12 @@ class Gemma4LoopAdapter(nn.Module):
             out.h_in, out.h_out = h_in0, h_out0
 
         if not return_logits:
+            # Memory-efficient training path: the head has 262k outputs, so running
+            # it over the whole sequence costs more VRAM than the transformer itself.
+            # Only the supervised positions go through lm_head (mathematically
+            # identical to a full forward + shift + ignore_index).
+            if labels is not None:
+                out.loss = self._loss_from_hidden(h, labels)
             return out
 
         logits = self.lm_head(h)
@@ -294,6 +301,17 @@ class Gemma4LoopAdapter(nn.Module):
         if labels is not None:
             out.loss = self._loss(logits, labels)
         return out
+
+    def _loss_from_hidden(self, h: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        h_shift = h[:, :-1]
+        tgt = labels[:, 1:]
+        mask = tgt != -100
+        sel = h_shift[mask]
+        logits = self.lm_head(sel)
+        cap = getattr(self.lm.config, "final_logit_softcapping", None)
+        if cap:
+            logits = torch.tanh(logits / cap) * cap
+        return nn.functional.cross_entropy(logits.float(), tgt[mask])
 
     def _loss(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         shift_logits = logits[..., :-1, :].contiguous()

@@ -15,40 +15,34 @@ WLOG=/tmp/train_window.log
 log() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$WLOG"; }
 
 start_server() {
-  if pgrep -f "port 8080" >/dev/null 2>&1; then
-    log "llama-server already running"
+  if systemctl is-active --quiet llama-fast.service; then
+    log "llama-fast.service already active"
     return
   fi
-  log "restarting llama-server on :8080"
-  cd "$LLAMA_DIR" || return
-  nohup "$LLAMA_BIN" \
-    --model "$LLAMA_MODEL" \
-    --host 0.0.0.0 --port 8080 \
-    --alias qwen3.5-9b-fast \
-    --ctx-size 262144 --parallel 1 \
-    --n-gpu-layers 99 --flash-attn on \
-    --batch-size 2048 --ubatch-size 512 \
-    --cache-type-k q8_0 --cache-type-v q8_0 \
-    --threads 4 --threads-batch 4 --no-warmup --metrics \
-    >> /tmp/llama9b.log 2>&1 &
-  sleep 8
-  curl -s --max-time 10 http://127.0.0.1:8080/v1/models >/dev/null && log "server back up" || log "WARNING: server did not answer yet"
+  log "starting llama-fast.service"
+  systemctl start llama-fast.service
+  for _ in $(seq 1 30); do
+    curl -s --max-time 3 http://127.0.0.1:8080/v1/models >/dev/null 2>&1 && break
+    sleep 2
+  done
+  curl -s --max-time 5 http://127.0.0.1:8080/v1/models >/dev/null && log "server back up" || log "WARNING: server did not answer yet"
 }
 
 stop_server() {
-  log "stopping llama-server (VRAM handover)"
-  pkill -f "port 8080" 2>/dev/null
-  for _ in $(seq 1 20); do
-    pgrep -f "port 8080" >/dev/null 2>&1 || break
+  log "stopping llama-fast.service (VRAM handover)"
+  systemctl stop llama-fast.service
+  for _ in $(seq 1 30); do
+    systemctl is-active --quiet llama-fast.service || break
     sleep 1
   done
-  sleep 2
+  sleep 3
   nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader | sed 's/^/    VRAM: /' | tee -a "$WLOG"
 }
 
 trap 'log "exit trap"; start_server' EXIT INT TERM
 
 log "=== training window start ==="
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 stop_server
 cd "$PROJ" || exit 1
 "$PY" -m gemma4_loop.train "$@" 2>&1 | tee -a "$WLOG"

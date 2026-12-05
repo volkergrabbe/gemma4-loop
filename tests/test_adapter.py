@@ -70,7 +70,7 @@ def main() -> int:
     # much larger share than on the real 12B (~0.05%). Only sanity-check here.
     check("trainable surface small", tr / tot < 0.05, f"{100 * tr / tot:.3f}%")
     trainable_names = {n for n, p in adapter.named_parameters() if p.requires_grad}
-    allowed = ("step_embeddings", "loop_gates", "loop_norm", "input_norm", "lora_A", "lora_B", "pass_gate")
+    allowed = ("step_embeddings", "loop_gates", "loop_norm", "input_norm", "down", "up", "gate")
     stray = [n for n in trainable_names if not any(part.startswith(allowed) for part in n.split("."))]
     check("only adapter params trainable", not stray, f"stray={stray[:3]}")
 
@@ -109,8 +109,82 @@ def main() -> int:
                if p.requires_grad and (p.grad is None or not torch.isfinite(p.grad).all())]
     check("gradients on all adapter params", not missing, f"missing={missing[:4]}")
     check("loss finite", bool(torch.isfinite(loss_out.loss)))
-    lora_grads = [m.lora_B.grad.abs().sum().item() for m in adapter.lora_modules]
-    check("LoRA_B receives gradient", sum(lora_grads) > 0, f"sum={sum(lora_grads):.3e}")
+    up_grads = [m.up.weight.grad.abs().sum().item() if m.up.weight.grad is not None else 0.0
+                for m in adapter.core]
+    check("core adapter receives gradient", sum(up_grads) > 0, f"sum={sum(up_grads):.3e}")
+
+    # 4b) cheap loss path must equal the full-logits path exactly
+    with torch.no_grad():
+        full = adapter(input_ids=ids, attention_mask=mask, num_loops=3, return_logits=True)
+        ref_loss = adapter._loss(full.logits, labels)
+        cheap = adapter(input_ids=ids, attention_mask=mask, labels=labels, num_loops=3, return_logits=False)
+    dl = abs(float(ref_loss) - float(cheap.loss))
+    check("cheap loss == full-logit loss", dl < 1e-6, f"|d|={dl:.2e}")
+
+    # 4c) gradient checkpointing + multi-pass must not raise CheckpointError
+    #     (this is exactly what broke on the real 12B: pass_idx was Python state)
+    adapter.zero_grad(set_to_none=True)
+    adapter.lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    adapter.train()
+    try:
+        o = adapter(input_ids=ids, attention_mask=mask, labels=labels, num_loops=3, return_logits=False)
+        o.loss.backward()
+        ok = True
+        err = ""
+    except Exception as e:
+        ok = False
+        err = f"{type(e).__name__}: {e}"
+    check("checkpointing + T=3 backward", ok, err[:90])
+    if ok:
+        g = sum(m.up.weight.grad.abs().sum().item() for m in adapter.core if m.up.weight.grad is not None)
+        check("grads survive checkpoint recompute", g > 0, f"sum={g:.3e}")
+    adapter.eval()
+
+    # 4d) regression: a layer whose first parameter is a packed uint8 tensor
+    #     (bitsandbytes 4-bit) must not poison the adapter's dtype
+    from gemma4_loop.adapter import CoreLayer
+
+    class FakeQuantLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.packed = torch.nn.Parameter(torch.zeros(4, 4, dtype=torch.uint8), requires_grad=False)
+            self.norm = torch.nn.Parameter(torch.ones(8), requires_grad=False)
+
+        def forward(self, h, **kw):
+            return h
+
+    try:
+        cl = CoreLayer(FakeQuantLayer(), 8, 2, 2.0, 3, dtype=torch.float32)
+        ok, err = cl.down.weight.dtype.is_floating_point, ""
+    except Exception as e:
+        ok, err = False, f"{type(e).__name__}: {e}"
+    check("uint8 (4-bit) layer does not break adapter dtype", ok, err[:80])
+
+    # 4e) save/load round-trip: adapter.pt must contain ONLY adapter tensors.
+    #     A earlier prefix filter kept `core.N.layer.*` (the frozen base layer
+    #     wrapped inside CoreLayer), producing a 1.47 GB checkpoint.
+    import tempfile, inspect, pathlib
+    import gemma4_loop.train as train_mod
+
+    # NB: adapter.state_dict() DOES contain `core.N.layer.*` (the frozen base
+    # layer lives inside CoreLayer). The invariant is that save() drops them.
+
+    with tempfile.TemporaryDirectory() as td:
+        out = pathlib.Path(td)
+        class A: pass
+        a = A()
+        a.loop_start, a.loop_end, a.max_loops = 6, 12, max_loops
+        a.lora_r, a.lora_alpha, a.model = 4, 8.0, "tiny"
+        train_mod.save(adapter, out, a)
+        size = (out / "adapter.pt").stat().st_size
+        # tiny model: adapter must be far, far below the 1.47 GB class of bug
+        check("checkpoint is compact", size < 3 * 2**20, f"{size / 2**20:.2f} MiB")
+        state = torch.load(out / "adapter.pt", map_location="cpu", weights_only=True)
+        check("checkpoint has no .layer. keys",
+              not any(".layer." in k for k in state), "")
+        missing, unexpected = adapter.load_state_dict(state, strict=False)
+        missing = [k for k in missing if ".layer." not in k]
+        check("checkpoint reloads without missing adapter tensors", not missing, str(missing[:3]))
 
     # 5) Procrustes bridge
     with torch.no_grad():

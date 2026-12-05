@@ -65,10 +65,15 @@ class ChatSFTDataset(torch.utils.data.Dataset):
 
     def _render(self, ex: SFTExample) -> tuple[str, str]:
         msgs = [{"role": "user", "content": ex.prompt}]
-        try:
-            prefix = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        except Exception:
-            prefix = f"User: {ex.prompt}\n\nAssistant: "
+        # NEVER fall back to a hand-written format: the first pilot did, because
+        # chat_template.jinja was not downloaded, and the model was then trained on
+        # a prompt format it had never seen (loss stuck at ~4.4, nothing learned).
+        if not getattr(self.tok, "chat_template", None):
+            raise RuntimeError(
+                "tokenizer has no chat_template -- download chat_template.jinja from the "
+                "checkpoint repo; training on a guessed format is worthless"
+            )
+        prefix = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         return prefix, prefix + ex.answer
 
     def __getitem__(self, idx):
