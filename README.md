@@ -12,7 +12,7 @@ Layer 36..47   coda      12 layers, once
 | | |
 |---|---|
 | base parameters | 11,959,730,224 (BF16) |
-| trainable | 4,410,223 — **0.037 %** |
+| trainable | 1,493,799 — **0.0125 %** |
 | effective depth | 48 / 60 / 72 layers at T = 1 / 2 / 3 |
 | T = 1 | bit-identical to the stock model, `max|Δ| = 0` |
 | training | QLoRA 4-bit NF4, gradient checkpointing, 4-bit base |
@@ -34,6 +34,9 @@ West, *Rotating the Bottleneck* (2026), and hold structurally for the 12B Unifie
 This repo fixes (1) with a closed-form **orthogonal Procrustes bridge** (`R = U Vᵀ` from
 `SVD(X_outᵀ X_in)`), fitted in **0 gradient steps**, and (2) by anchoring the gated residual on
 the *pre-loop* state.
+
+On the real 12B the bridge lifts cross-pass alignment from `cos 0.097` to `cos 0.731`
+(1655 calibration rows) — not to 0.999, which is what the toy config in the test suite reaches.
 
 Measured in `tests/test_adapter.py`:
 
@@ -71,7 +74,7 @@ Training samples `T ∈ {1, 2, max_loops}` per step (`--mode random`) or optimis
 
 ```
 gemma4_loop/procrustes.py   orthogonal bridge, closed form
-gemma4_loop/adapter.py      Gemma4LoopAdapter: core loop, gates, pass-conditioned LoRA
+gemma4_loop/adapter.py      Gemma4LoopAdapter: core loop, per-layer rank-16 residual adapter, gates
 gemma4_loop/data.py         GSM8K + Alpaca mixture, chat template, loss masking
 gemma4_loop/train.py        QLoRA training loop, bridge calibration
 gemma4_loop/eval.py         cross-entropy + greedy generation per T
@@ -84,10 +87,37 @@ tests/test_adapter.py       15 invariants on CPU with a tiny config
   but slow. A cache wrapper mapping `(pass, layer_idx)` onto cache slots is separate work.
 - **No inference backend for daily use.** The adapter lives in PyTorch; llama.cpp/Radiance
   would need its own architecture path (the same work as `arch/qwen35loop`, for Gemma).
-- **No ablation yet.** One loop window and one `T` set is configured, not measured.
+- **No ablation of the loop window yet.** One window (24–35) and one `T` set is measured; the
+  12-layer and 6-layer variants are untested.
+- **The gate never opened.** `gate1` sat at ~0.002 through 300 steps, even with a 20× higher
+  learning rate on its param group. Whatever the loop adds comes from the residual adapters and
+  the step embeddings, not from the gate — that deserves an ablation before tuning further.
 
-The measurement that matters — whether extra passes actually lower held-out cross-entropy on
-the 12B — is the missing number. The harness for it is `eval.py`.
+## Measured: does it pay off?
+
+24 GSM8K **test** examples (never trained on), native chat prefix, identical batches for every
+depth. `tools/loop_holdout_check.py`:
+
+| depth | cross-entropy | vs base | tok/s |
+|---|---:|---:|---:|
+| base | 2.3443 | — | 8.3 |
+| T=1 | 2.3493 | +0.2 % | 8.3 |
+| T=2 | 1.3281 | **−43.3 %** | 6.4 |
+| T=3 | 1.2977 | **−44.6 %** | 5.1 |
+
+T≥2 beat the base model on **all 24** examples (best depth: T=2 nine times, T=3 fifteen times).
+
+**But the free generation does not hold up.** Greedy decoding at T=3 collapses into repetition
+loops ("The total count is 15" twenty times), T=2 produces the correct answer and then repeats.
+So the loop sharpens the answer distribution without producing a usable answer — the honest
+verdict is *interesting measurement, not yet a tool*.
+
+Two things that made earlier numbers wrong, both fixed here:
+
+- `build_examples(reasoning=120)` returns the first 120 GSM8K **train** rows — a subset of the
+  1200 rows used for training. The first T=2/T=3 cross-entropy drop was measured on training data.
+- `eval.py` generated with `add_generation_prompt=True`, which injects an empty thought channel —
+  a format the base model was not tuned on, making generation look worse than it is.
 
 ## Reference
 
@@ -97,7 +127,7 @@ Procrustes Mid-Stack Recurrence in Gemma 4 31B* (2026) —
 
 That work retrofits the 31B model onto a 24 GB card with hourglass compression. This repo takes
 the opposite trade: a smaller base (12B), no compression of the base weights, one 12 GB consumer
-card, and 0.037 % of trainable parameters.
+card, and 0.0125 % of trainable parameters.
 
 ## License
 

@@ -109,6 +109,41 @@ im Graph gespeichert und beim Replay korrekt. Der Layer selbst bleibt unangetast
 | 4 | `CheckpointError` im Backward | `_pass_idx` als Python-Zustand | siehe oben, `CoreLayer` |
 | 5 | `RuntimeError: Only Tensors of floating point ... can require gradients` | `next(param).dtype` ist bei bitsandbytes-4-Bit **uint8** (gepackte Gewichte) | Dtype aus `embed_tokens.weight` |
 
+## Der zweite Fallstrick: das Generierungs-Prompt ist nicht das Trainingsformat
+
+Nach dem Template-Fix trainierte `gates300` sauber durch (300 Steps, 35 min) und
+die Evaluation meldete ein scheinbar gewaltiges Loop-Ergebnis:
+
+```
+T=1: 4.2913    T=2: 2.2277 (−2.06)    T=3: 2.1773 (−2.11)
+```
+
+Zu schön, um wahr zu sein — und es war nicht wahr. Drei Messungen brachten die
+Auflösung:
+
+1. **Kontrolllauf** (`tools/base_ce_check.py`): Basis-Modell pur 3,7120 vs.
+   Adapter T=1 3,7131 (Δ +0,0012). Der T=1-Pfad ist nachweislich bit-identisch —
+   die hohe CE ist eine **Eigenschaft des Basismodells auf diesen Daten**.
+2. **Template-Autopsie** (`tools/render_target.py`): Das native
+   Assistenten-Target des Modells ist
+   `<|turn>model\n + Antwort + <turn|>\n` — **ohne** Thought-Kanal.
+   `add_generation_prompt=True` injiziert dagegen einen leeren, geschlossenen
+   Thought-Kanal (`<|channel>thought\n<channel|>`) in den Prompt.
+3. Das SFT-Ziel war „Prompt mit leerem Thought + nackte Antwort ohne
+   `<turn|>`" — eine Sequenz, die es im Trainingsformat des Modells nie gab.
+   Das eingefrorene T=1 kann sie nur mit ~2,5 CE Aufschlag vorhersagen; der
+   Adapter (T≥2) lernt in 300 Steps, die Format-Lücke zu kompensieren. Der
+   „Loop-Gewinn" von −2,06 war überwiegend **Format-Kompensation**, kein
+   Reasoning-Gewinn.
+
+**Fix:** `render_pair()` in `data.py` baut Prefix und Ziel jetzt aus der
+vollständigen Konversation über das Template selbst — Prefix endet am
+Generierungspunkt `<|turn>model\n`, das überwachte Segment schließt den Turn mit
+`<turn|>\n` ab. Greedy-Generierung und CE-Messung benutzen denselben Prefix und
+stoppen auf `<turn|>` + EOS. Trainiert wird damit auf genau dem Format, das das
+Modell aus seinem eigenen Pretraining kennt — erst damit ist T=1 ein faires
+Baseline und ein T=2-Vorteil als Loop-Effekt interpretierbar.
+
 ## Der teuerste Fehler: fehlendes Chat-Template
 
 Der erste Pilot über 300 Steps lief fehlerfrei durch und hat **nichts gelernt**. Die

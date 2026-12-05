@@ -58,7 +58,7 @@ qm guest exec 502 -- bash -lc "cd /home/administrator/src/llama.cpp && nohup ./b
 
 | Größe | Wert |
 |---|---|
-| Trainierbar | 4.410.223 Parameter (0,037 % von 11,96 Mrd.) — exakt aus der Config gerechnet |
+| Trainierbar | 1.493.799 Parameter (0,0125 % von 11,96 Mrd.) — Log von `runs/gates300`; die 4,41-Mio.-Zahl aus der Config-Rechnung beschreibt q/k/v/o-LoRA, das der Code **nicht** nutzt |
 | VRAM 4-bit | ~8,3 GB Gewichte + ~1–2 GB Aktivierungen bei seq 512 |
 | Checkpoint | `adapter.pt` ≈ 25 MB, `bridge.pt` ≈ 59 MB (3840² fp32) |
 

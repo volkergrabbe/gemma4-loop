@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Rendert die Grafik zur Gemma-4-12B-Loop-Serie (1200x1200 + 1200x675).
 
-Alle Zahlen als Konstanten hier -- Post-Text und Doku lesen dieselben Werte.
-Quelle: gemma4_loop/runs + config.json von google/gemma-4-12B-it.
+Alle Zahlen als Konstanten hier -- Grafik, Post und README lesen dieselben Werte.
+Quellen:
+  trainierbar  Log von runs/gates300 (VM 502)
+  CE           tools/loop_holdout_check.py, 24 GSM8K-Test-Beispiele, runs/native300
+  Bruecke      Kalibrier-Probe gates300: cos 0.0970 -> 0.7313 ueber 1655 Zeilen
 """
 import subprocess
 from pathlib import Path
@@ -11,12 +14,14 @@ OUT = Path(__file__).parent
 
 # ---- Fakten (eine Quelle fuer Grafik, Post, Doku) ----
 BASIS_PARAMS = 11_959_730_224          # google/gemma-4-12B-it, BF16, laut HF-API
-TRAIN_PARAMS = 4_410_223               # gemessen: q/k/v/o-LoRA r=16 auf Layer 24..35 + Gates/Norms
+TRAIN_PARAMS = 1_493_799               # down/up rank 16 x 12 Kern-Layer + Gates + Step-Emb + Norms
 TRAIN_PCT = 100 * TRAIN_PARAMS / BASIS_PARAMS
 LAYER_TOTAL = 48
 LOOP_START, LOOP_END = 24, 36          # 12 Layer = 2 Makrobloecke (5x sliding + 1x full)
 EFF_DEPTH = (48, 60, 72)
-COS_BEFORE, COS_AFTER = 0.0514, 0.999  # Referenz 31B: 0.0514; eigener Test: -> 0.999
+CE_BASE, CE_T2, CE_T3 = 2.3443, 1.3281, 1.2977   # GSM8K-test, 24 Beispiele, native Prefix
+TPS = (8.3, 6.4, 5.1)                             # tok/s bei T=1/2/3, greedy, Full-Re-Forward
+COS_BEFORE, COS_AFTER = 0.097, 0.731               # echte Kalibrierung 12B (nicht 0.999 aus dem Toy-Test)
 VRAM_GB = 12
 GPU = "RTX 4070"
 DATE = "05.12.2026"
@@ -54,27 +59,25 @@ def kpi(value, label, colour, px):
 
 def build(w, h):
     quer = h < 900
-    px = (w / 1200.0) if quer else (w / 1000.0)
+    px = (w / 1200.0) if quer else (w / 960.0)
 
     stack = (
         bar("Layer 0–23", "24 Layer", "einmal (Prelude)", ACC, int(44 * px), px)
-        + bar("Layer 24–35", "12 Layer × T", "T ≤ 3, 2 Makroblöcke", WARM, int(60 * px), px, dashed=True)
+        + bar("Layer 24–35", "12 Layer × T", "2 Makroblöcke", WARM, int(60 * px), px, dashed=True)
         + bar("Layer 36–47", "12 Layer", "einmal (Coda)", ACC, int(44 * px), px)
     )
 
-    statement = "" if quer else (
-        f"<div style='margin-top:{int(20*px)}px;font-size:{int(20*px)}px;color:{TXT};"
-        f"white-space:nowrap'>Ein Pass mehr = <span style='color:{WARM};font-weight:700'>+12 Layer "
-        f"Tiefe</span>, <span style='color:{OK};font-weight:700'>0 neue Gewichte</span>.</div>"
-    )
-
-    caveat = "" if quer else (
-        f"<div style='margin-top:{int(22*px)}px;background:{CARD};border:1px solid {LINE};"
-        f"border-left:3px solid {WARM};border-radius:8px;padding:{int(14*px)}px {int(18*px)}px;"
-        f"font-size:{int(16*px)}px;color:{MUT}'>"
-        f"<span style='color:{TXT};font-weight:600'>Offen:</span> "
-        f"virtueller KV-Cache. Generierung läuft noch per Full-Re-Forward pro Token — "
-        f"korrekt, aber langsam.</div>"
+    bottom = "" if quer else (
+        f"<div style='display:flex;gap:{int(16*px)}px;margin-top:{int(22*px)}'>"
+        f"<div style='flex:1;background:{CARD};border:1px solid {LINE};border-left:3px solid {OK};"
+        f"border-radius:8px;padding:{int(14*px)}px {int(18*px)}px;font-size:{int(16*px)}px;color:{MUT}'>"
+        f"<span style='color:{TXT};font-weight:700'>Gemessen:</span> 24 von 24 Test-Beispielen "
+        f"besser mit T≥2. Ein Pass mehr = 12 Layer mehr Tiefe, 0 neue Gewichte.</div>"
+        f"<div style='flex:1;background:{CARD};border:1px solid {LINE};border-left:3px solid {WARM};"
+        f"border-radius:8px;padding:{int(14*px)}px {int(18*px)}px;font-size:{int(16*px)}px;color:{MUT}'>"
+        f"<span style='color:{TXT};font-weight:700'>Offen:</span> ab T=3 bricht die Generierung in "
+        f"Wiederholungen; kein KV-Cache — {de(TPS[0],1)} / {de(TPS[1],1)} / {de(TPS[2],1)} tok/s.</div>"
+        f"</div>"
     )
 
     p = int(64 * px)
@@ -82,7 +85,7 @@ def build(w, h):
     <div style='font-size:{int(16*px)}px;color:{MUT};letter-spacing:.14em;
                 text-transform:uppercase;margin-bottom:{int(10*px)}px;white-space:nowrap'>
       Gemma 4 12B · Depth-Loop-Adapter</div>
-    <div style='font-size:{int(50*px)}px;font-weight:800;line-height:1.08;
+    <div style='font-size:{int(44*px)}px;font-weight:800;line-height:1.08;white-space:nowrap;
                 margin-bottom:{int(10*px)}'>Mittlerer Block zweimal laufen</div>
     <div style='font-size:{int(23*px)}px;color:{MUT};margin-bottom:{int(30*px)}px'>
       Basis eingefroren · {GPU}, {VRAM_GB} GB · QLoRA 4-bit</div>
@@ -93,15 +96,16 @@ def build(w, h):
           Effektive Tiefe: <span style='color:{TXT};font-weight:700'>{EFF_DEPTH[0]}</span>
           → <span style='color:{TXT};font-weight:700'>{EFF_DEPTH[1]}</span>
           → <span style='color:{TXT};font-weight:700'>{EFF_DEPTH[2]}</span> Layer bei T=1/2/3</div>
-        {statement}
-        {caveat}
+        <div style='font-size:{int(18*px)}px;color:{MUT};margin-top:{int(6*px)}px'>
+          Brücke: cos {de(COS_BEFORE,2)} → {de(COS_AFTER,2)}, 0 Gradientenschritte</div>
       </div>
       <div style='flex:1'>
         {kpi(f"{de(TRAIN_PARAMS/1e6, 2)} Mio.", f"trainierbare Parameter = {de(TRAIN_PCT, 3)} %", OK, px)}
-        {kpi("T=1 = Original", "bit-identisch, max |Δ| = 0", ACC, px)}
-        {kpi(f"cos {de(COS_BEFORE,2)} → {de(COS_AFTER,3)}", "Procrustes-Brücke, 0 Gradientenschritte", WARM, px)}
+        {kpi("T=1 = Original", "bit-identisch, CE +0,2 %", ACC, px)}
+        {kpi(f"{de(CE_BASE,2)} → {de(CE_T3,2)}", f"CE auf GSM8K-Test, T=3 (−{de(100*(1-CE_T3/CE_BASE),0)} %)", WARM, px)}
       </div>
-    </div>"""
+    </div>
+    {bottom}"""
     return (
         "<!doctype html><html><head><meta charset='utf-8'><style>"
         "*{margin:0;padding:0;box-sizing:border-box}"
@@ -115,7 +119,7 @@ def build(w, h):
         f"border-top:1px solid {LINE};padding-top:12px;white-space:nowrap}}"
         "</style></head><body>"
         f"<div class='wrap'><div class='main'>{body}</div>"
-        f"<div class='foot'><span>Eigene Messung {DATE} · Base: google/gemma-4-12B-it</span>"
+        f"<div class='foot'><span>Messung {DATE} · GSM8K-Test, 24 Beispiele, Base: google/gemma-4-12B-it</span>"
         "<span>github.com/volkergrabbe/gemma4-loop</span></div></div></body></html>"
     )
 

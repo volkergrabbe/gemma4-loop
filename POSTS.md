@@ -1,41 +1,43 @@
 # Posts: Gemma 4 12B Depth-Loop-Adapter
 
-Stand 05.12.2026. Faktenquelle: `runs/loop/adapter_config.json`, `tests/test_adapter.py`,
-`config.json` von `google/gemma-4-12B-it` (HF-API: 11.959.730.224 Parameter BF16).
-Grafik: `bilder/build_bilder.py` (Zahlen als Konstanten im Skript).
+Stand 05.12.2026, mit Messwerten. Quellen:
+- `runs/gates300` → trainierbar 1.493.799 Parameter (Log der VM 502)
+- `tools/loop_holdout_check.py`, `runs/native300` → CE auf 24 GSM8K-**Test**-Beispielen
+  (Test-Split, nie trainiert), natives Chat-Präfix, identische Batches für alle T
+- `bilder/build_bilder.py` → Grafik, Zahlen als Konstanten im Skript
 
 ## Ton und Regeln
 
 - Deutsch, erste Person, kein Marketing. Sperrliste: revolutionär, nahtlos, Game-Changer, „in einer Ära, in der".
-- Keine Zahl ohne Messung. Was noch nicht gemessen ist, steht als „offen" im Text — nicht als Behauptung.
-- Ein Post = eine Aussage. LinkedIn trägt die Mechanik, Bluesky den Einzeiler, Facebook die Erzählung.
+- Keine Zahl ohne Messung. Wo etwas nicht gemessen ist, steht „offen" — nicht als Behauptung.
+- Das Ergebnis ist gemischt und wird als gemischt erzählt. Kein Post behauptet einen Nutzen, den die Generierung nicht zeigt.
 - Emojis: keine (Ausnahme ⚠️).
 
 ---
 
-## Post 1 — LinkedIn (Mechanik + Repo-Link)
+## Post 1 — LinkedIn (Messung + Verdikt + Repo-Link)
 
 ![Architektur: Prelude 0-23, Loop-Kern 24-35, Coda 36-47](bilder/loop_quadrat.png)
 
-Ich habe Gemma 4 12B beigebracht, denselben Block zweimal zu laufen.
+Ich habe Gemma 4 12B beigebracht, denselben Block zweimal zu laufen. Dann habe ich gemessen, ob sich das lohnt — und die Antwort ist unbequem.
 
-Looping ist eine alte Idee und scheitert bei Gemma 4 an einer Eigenheit der Geometrie: Loop-Ausgang und Loop-Eingang liegen fast orthogonal zueinander (cos ≈ 0,05, also rund 87 Grad). Wer den Zustand einfach zurückaddiert, schiebt ihn seitwärts wieder ein. Für 31B ist das publiziert, für 12B habe ich es nachgebaut.
+Das Setup: Layer 24–35 laufen T-mal (T ≤ 3), Basis eingefroren, 1,49 Mio. trainierbare Parameter, also 0,012 % des Modells. Eine orthogonale Procrustes-Brücke verbiegt den Rücksprung, weil Loop-Ausgang und Loop-Eingang bei Gemma 4 fast im rechten Winkel zueinander liegen (cos 0,10 → 0,73 nach der Brücke, 0 Gradientenschritte). Gelaufen auf einer RTX 4070 mit 12 GB, QLoRA 4-bit.
 
-Mein Setup:
-- Layer 24–35 laufen T-mal, T ≤ 3, geschnitten auf Makroblöcke (5× sliding + 1× full attention)
-- orthogonale Procrustes-Brücke aus einer geschlossenen SVD, 0 Gradientenschritte
-- 4,41 Mio. trainierbare Parameter, 0,037 % des Modells
-- QLoRA 4-bit auf einer RTX 4070 mit 12 GB
+Gemessen auf 24 GSM8K-Test-Beispielen, die das Modell nie gesehen hat:
+- T=1 ist bit-identisch zum Original, Cross-Entropy +0,2 %
+- T=2: 2,34 → 1,33 (−43 %)
+- T=3: 2,34 → 1,30 (−45 %)
+- in allen 24 Beispielen war T≥2 besser als das Original
 
-Effektive Tiefe: 48 → 60 → 72 Layer. Entscheidend: T=1 ist bit-identisch zum Original (max |Δ| = 0). Der Adapter ist ein No-Op, solange die Gates zu sind — kaputt machen kann er das Modell also nicht.
+Klingt nach einem klaren Ja. Ist es nicht. Die freie Generierung bricht ab T=3 in Wiederholungsschleifen, T=2 liefert die richtige Antwort und fängt danach an zu wiederholen. Dazu 8,3 / 6,4 / 5,1 tok/s, weil es noch keinen KV-Cache gibt.
 
-Offen ist der KV-Cache. Ohne virtuelles Layer-Indexing läuft die Generierung per Full-Re-Forward pro Token: korrekt, aber langsam.
+Verdikt: als Messergebnis lohnt es sich, als Werkzeug noch nicht.
 
-Code, Tests und der ehrliche Stand: github.com/volkergrabbe/gemma4-loop
+Code, Rohdaten und die Stellen, an denen ich mich selbst korrigiert habe: github.com/volkergrabbe/gemma4-loop
 
 #Gemma #LocalLLM #OpenSource #LLM #MachineLearning
 
-**1. Kommentar:** Der Teil, der mich am längsten aufgehalten hat: `position_embeddings` ist bei Gemma 4 ein Dict pro Layer-Typ, kein gemeinsames Tupel — globale Layer fahren proportionales RoPE mit head_dim 512, lokale Standard-RoPE mit 256. Ein geteiltes Tupel verdreht die halbe Schleife. Wer loopt, ohne das zu wissen, misst Unsinn. Was mich interessiert: hat jemand von euch Looping auf einer Karte unter 16 GB laufen?
+**1. Kommentar:** Zwei Dinge, die ich unterwegs korrigieren musste. Erstens: die erste Auswertung lief auf GSM8K-Trainingszeilen, die im Training steckten — die schöne Zahl war kontaminiert, erst der Test-Split zählt. Zweitens: der Loop lief zuerst mit `add_generation_prompt=True`, was bei Gemma 4 einen leeren Thought-Kanal einsetzt; das Modell bekam eine Formatvorgabe, die es nicht kennt, und die Generierung sah schlechter aus als sie ist. Wer loopt: erst das Format prüfen, dann den Loop. Was mich interessiert: hat jemand von euch Looping auf einer Karte unter 16 GB laufen?
 
 ---
 
@@ -43,7 +45,7 @@ Code, Tests und der ehrliche Stand: github.com/volkergrabbe/gemma4-loop
 
 ![Architektur quer](bilder/loop_quer.png)
 
-Gemma 4 12B auf 12 GB: Ich loope Layer 24–35, Basis eingefroren, 4,41 Mio. Parameter trainiert (0,037 %). T=1 bleibt bit-identisch zum Original. Effektive Tiefe 48→72. Offen: KV-Cache. github.com/volkergrabbe/gemma4-loop
+Gemma 4 12B auf 12 GB: mittlerer Block 2–3× laufen. CE auf GSM8K-Test 2,34 → 1,30 (−45 %), 1,49 Mio. Parameter, T=1 bit-identisch. Aber: ab T=3 Wiederholungsschleifen. Lohnt sich als Experiment, noch nicht als Werkzeug. github.com/volkergrabbe/gemma4-loop
 
 ---
 
@@ -51,17 +53,15 @@ Gemma 4 12B auf 12 GB: Ich loope Layer 24–35, Basis eingefroren, 4,41 Mio. Par
 
 ![Architektur](bilder/loop_quadrat.png)
 
-Ich habe in den letzten Tagen versucht, aus einer 12-GB-Grafikkarte mehr Tiefe herauszuholen, ohne ein größeres Modell zu laden.
+Ich habe Gemma 4 12B beigebracht, denselben Block mehrmals zu laufen: die Layer 24 bis 35, zwei- oder dreimal statt einmal. Die Basis bleibt eingefroren, trainiert werden 1,49 Millionen Parameter — 0,012 Prozent des Modells. Gelaufen ist das in 4 Bit auf einer RTX 4070 mit 12 GB.
 
-Die Idee: ein Teil der Layer läuft nicht einmal durch, sondern mehrmals. Bei Gemma 4 12B sind das die Layer 24 bis 35. Der Rest bleibt unangetastet.
+Der Haken war nicht das Training, sondern die Geometrie: der Zustand, der aus dem Block herauskommt, passt nicht zu dem, der hineingeht, beide liegen fast im rechten Winkel. Eine Drehung, in einem Schritt ausgerechnet, hebt die Übereinstimmung von 0,10 auf 0,73.
 
-Der Haken war nicht das Training, sondern die Geometrie. Der Zustand, der aus dem Block herauskommt, passt nicht zu dem, der hineingeht — beide liegen fast im rechten Winkel. Wer ihn einfach zurückfüttert, schiebt ihn seitwärts ein. Die Lösung ist eine Drehung, die man in einem Schritt ausrechnet, ohne einen einzigen Trainingsschritt.
+Dann die Frage, ob es sich lohnt. Auf 24 Testaufgaben, die das Modell nie gesehen hat: Cross-Entropy fällt von 2,34 auf 1,30, also 45 Prozent besser, und zwar in allen 24 Aufgaben. Klingt gut, ist es aber nur halb: die freie Generierung fängt ab dem dritten Durchlauf an, sich zu wiederholen. Zwei Durchläufe geben die richtige Antwort und wiederholen danach. Dazu 8,3, 6,4 und 5,1 Tokens pro Sekunde.
 
-Ergebnis: 4,41 Millionen trainierbare Parameter, 0,037 Prozent des Modells, Basis eingefroren. Ein Durchlauf ist bit-identisch zum Original, zwei ergeben effektiv 60 statt 48 Layer, drei ergeben 72. In 4 Bit läuft das auf einer RTX 4070.
+Mein Fazit: als Experiment lohnt es sich, als Werkzeug noch nicht. Der nächste Schritt ist ein Cache, damit nicht jedes Token das ganze Modell neu rechnet.
 
-Offen sind zwei Dinge: ein Cache, damit die Generierung nicht pro Token das ganze Modell neu rechnet, und die Messung, ob die Extrarunden bessere Antworten bringen. Die Vorrichtung dafür liegt im Repo.
-
-Code und Stand zum Mitlesen: github.com/volkergrabbe/gemma4-loop
+Code und Rohdaten: github.com/volkergrabbe/gemma4-loop
 
 **Intern,** Buffer hat aktuell nur LinkedIn und Bluesky verbunden. Facebook muss von Hand gepostet werden oder der Kanal wird in Buffer erst hinzugefügt (Limit: 2 Kanäle im Plan).
 
@@ -71,23 +71,35 @@ Code und Stand zum Mitlesen: github.com/volkergrabbe/gemma4-loop
 
 | Kanal | Zeit | Bild | Stand |
 |---|---|---|---|
-| LinkedIn (volker-grabbe) | Di 09.12.2026, 08:15 | `loop_quadrat.png` (1200×1200) | Draft `6b13cc0a7dfe7571aa422547` |
-| Bluesky (volkergrabbe.bsky.social) | Di 09.12.2026, 12:10 | `loop_quer.png` (1200×675) | Draft `6b13cc0ceaa13026b653b660` |
+| LinkedIn (volker-grabbe) | Di 09.12.2026, 08:15 | `loop_quadrat.png` (1200×1200) | Draft `6b13cc0a7dfe7571aa422547`, Text + Bild aktualisiert |
+| Bluesky (volkergrabbe.bsky.social) | Di 09.12.2026, 12:10 | `loop_quer.png` (1200×675) | Draft `6b13cc0ceaa13026b653b660`, Text + Bild aktualisiert |
 | Facebook | manuell, Di 09.12.2026 | `loop_quadrat.png` | kein Buffer-Kanal |
 
 Beide Drafts liegen mit Datum in Buffer und gehen erst raus, wenn sie im Buffer-Dashboard
 freigegeben werden (`addPostToQueue` bzw. „Schedule").
 
-Bilder müssen vor dem Planen öffentlich erreichbar sein (Buffer akzeptiert nur URLs):
-Upload nach `mitakuye-project` unter `website/assets/img/`, Deploy prüfen, dann
+Bilder müssen öffentlich erreichbar sein (Buffer akzeptiert nur URLs): Upload nach
+`mitakuye-project` unter `website/assets/img/`, Deploy prüfen, dann
 `https://mitakuye.systems/assets/img/<datei>.png` einsetzen.
+
+## Zahlen, die im Post stehen (Nachweis)
+
+| Zahl | Wert | Quelle |
+|---|---|---|
+| trainierbar | 1.493.799 (0,0125 % von 11.959.730.224) | Trainingslog `runs/gates300` |
+| CE Basis / T=1 | 2,3443 / 2,3493 (+0,2 %) | `loop_holdout_check.py`, 24 Test-Beispiele |
+| CE T=2 / T=3 | 1,3281 (−43,3 %) / 1,2977 (−44,6 %) | dieselben Batches |
+| besser mit T≥2 | 24 von 24 | Best-Depth-Auszählung |
+| Brücke | cos 0,097 → 0,731, 0 Gradientenschritte | Kalibrier-Probe auf 1655 Zeilen |
+| tok/s T=1/2/3 | 8,3 / 6,4 / 5,1 | Greedy, Full-Re-Forward, natives Präfix |
+| Generierung | T=3 → Wiederholungsschleifen, T=2 → Antwort, dann Wiederholung | dieselbe Messung |
 
 ## Prüfliste vor dem Posten
 
 - [ ] Repo ist öffentlich erreichbar (HTTP 200 ohne Login) und der Link im Text zeigt darauf
-- [ ] README im Repo nennt denselben Stand wie der Post (0,037 %, T=1 identisch, KV-Cache offen)
+- [ ] README nennt denselben Stand (1,49 Mio., CE-Zahlen, KV-Cache offen)
 - [ ] Grafik-URLs antworten mit 200 und `image/png`, Bytegröße identisch zur lokalen Datei
-- [ ] LinkedIn-Post: 100–199 Wörter, Zeile 1 mit „Ich", ≤ 5 Tags, 1. Kommentar im Buffer-Feld gesetzt
+- [ ] LinkedIn: 100–199 Wörter, Zeile 1 mit „Ich", ≤ 5 Tags, 1. Kommentar im Buffer-Feld gesetzt
 - [ ] Bluesky: ≤ 300 Zeichen (nach jeder Änderung neu zählen)
-- [ ] Keine erfundenen Messwerte: solange `eval.py` nicht gelaufen ist, steht im Text „steht noch aus"
-- [ ] Wenn die Messung vorliegt: Cross-Entropy T=2/T=3 **und** Grafik nachziehen, nicht nur den Text
+- [ ] Jede Zahl im Text steht auch in der Tabelle oben — keine Zahl ohne Quelle
+- [ ] Bei einer neuen Messung: Text **und** Grafik nachziehen, nicht nur den Text
