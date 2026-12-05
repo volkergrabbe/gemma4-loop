@@ -173,7 +173,7 @@ def main() -> int:
         out = pathlib.Path(td)
         class A: pass
         a = A()
-        a.loop_start, a.loop_end, a.max_loops = 6, 12, max_loops
+        a.loop_start, a.loop_end, a.max_loops = 6, 12, 3
         a.lora_r, a.lora_alpha, a.model = 4, 8.0, "tiny"
         train_mod.save(adapter, out, a)
         size = (out / "adapter.pt").stat().st_size
@@ -183,7 +183,7 @@ def main() -> int:
         check("checkpoint has no .layer. keys",
               not any(".layer." in k for k in state), "")
         missing, unexpected = adapter.load_state_dict(state, strict=False)
-        missing = [k for k in missing if ".layer." not in k]
+        missing = [k for k in missing if not (k.startswith("base.") or ".layer." in k)]
         check("checkpoint reloads without missing adapter tensors", not missing, str(missing[:3]))
 
     # 5) Procrustes bridge

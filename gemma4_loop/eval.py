@@ -36,9 +36,9 @@ def load_adapter(run: Path, model_id: str | None = None, use_4bit: bool = True, 
     )
     state = torch.load(run / "adapter.pt", map_location="cpu", weights_only=True)
     missing, unexpected = adapter.load_state_dict(state, strict=False)
-    # `core.N.layer.*` are the frozen base weights living inside CoreLayer --
-    # they are deliberately NOT saved, so their absence is expected.
-    missing = [k for k in missing if ".layer." not in k]
+    # `core.N.layer.*` and `base.*` are frozen base weights -- deliberately
+    # not saved, so their absence is expected.
+    missing = [k for k in missing if not (k.startswith("base.") or ".layer." in k)]
     bridge_path = run / "bridge.pt"
     if bridge_path.exists():
         adapter.set_bridge(torch.load(bridge_path, map_location="cpu", weights_only=True))
