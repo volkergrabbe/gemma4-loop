@@ -187,6 +187,27 @@ def main() -> int:
                    if not (k.startswith(("base.", "lm.", "lm_head.")) or ".layer." in k)]
         check("checkpoint reloads without missing adapter tensors", not missing, str(missing[:3]))
 
+    # 4f) native SFT format: prefix carries the model-turn header, no thought
+    #     channel; the supervised segment ends with the turn close.
+    class _StubTok:
+        chat_template = "x"
+
+        def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False):
+            if len(msgs) == 1:
+                return "<bos><|turn>user\nQ<turn|>\n"
+            return "<bos><|turn>user\nQ<turn|>\n<|turn>model\nA<turn|>\n"
+
+    from gemma4_loop.data import render_pair, render_prompt
+
+    pre, full = render_pair(_StubTok(), "Q", "A")
+    check("native prefix ends at model-turn header",
+          pre.endswith("<|turn>model\n"), repr(pre[-20:]))
+    check("native prefix has no thought channel", "<|channel>" not in pre, "")
+    check("native target closes the turn", full.endswith("A<turn|>\n"), repr(full[-12:]))
+    check("native prefix is a real prefix", full.startswith(pre), "")
+    check("render_prompt matches render_pair prefix",
+          render_prompt(_StubTok(), "Q") == pre, "")
+
     # 5) Procrustes bridge
     with torch.no_grad():
         x_in = torch.randn(4096, 64)

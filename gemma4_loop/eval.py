@@ -49,13 +49,12 @@ def load_adapter(run: Path, model_id: str | None = None, use_4bit: bool = True, 
 
 @torch.no_grad()
 def held_out_loss(adapter, tok, examples, loops: list[int], limit: int, seq_len: int = 1024):
-    from gemma4_loop.data import collate
+    from gemma4_loop.data import collate, render_pair
 
     rows = []
     for ex in examples[:limit]:
-        prefix = tok.apply_chat_template([{"role": "user", "content": ex.prompt}],
-                                         tokenize=False, add_generation_prompt=True)
-        full = tok(prefix + ex.answer, add_special_tokens=False).input_ids[:seq_len]
+        prefix, full_text = render_pair(tok, ex.prompt, ex.answer)
+        full = tok(full_text, add_special_tokens=False).input_ids[:seq_len]
         n_pre = min(len(tok(prefix, add_special_tokens=False).input_ids), len(full))
         labels = [-100] * n_pre + full[n_pre:]
         b = collate([{"input_ids": full, "labels": labels}], pad_token_id=tok.pad_token_id or 0)
@@ -76,10 +75,13 @@ def held_out_loss(adapter, tok, examples, loops: list[int], limit: int, seq_len:
 @torch.no_grad()
 def greedy(adapter, tok, prompt: str, loops: int, max_new: int = 96):
     dev = next(adapter.parameters()).device
-    prefix = tok.apply_chat_template([{"role": "user", "content": prompt}],
-                                     tokenize=False, add_generation_prompt=True)
-    ids = tok(prefix, return_tensors="pt").input_ids.to(dev)
-    eos = {tok.eos_token_id, getattr(tok, "eos_token_id", None)}
+    from gemma4_loop.data import render_prompt
+
+    prefix = render_prompt(tok, prompt)
+    ids = tok(prefix, add_special_tokens=False, return_tensors="pt").input_ids.to(dev)
+    # native turn close + eos both end the generation
+    tc = tok.convert_tokens_to_ids("<turn|>")
+    eos = {i for i in (getattr(tok, "eos_token_id", None), tc) if i is not None and i >= 0}
     t0 = time.time()
     for _ in range(max_new):
         o = adapter(input_ids=ids, num_loops=loops, return_logits=True)

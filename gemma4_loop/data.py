@@ -64,17 +64,7 @@ class ChatSFTDataset(torch.utils.data.Dataset):
         return len(self.examples)
 
     def _render(self, ex: SFTExample) -> tuple[str, str]:
-        msgs = [{"role": "user", "content": ex.prompt}]
-        # NEVER fall back to a hand-written format: the first pilot did, because
-        # chat_template.jinja was not downloaded, and the model was then trained on
-        # a prompt format it had never seen (loss stuck at ~4.4, nothing learned).
-        if not getattr(self.tok, "chat_template", None):
-            raise RuntimeError(
-                "tokenizer has no chat_template -- download chat_template.jinja from the "
-                "checkpoint repo; training on a guessed format is worthless"
-            )
-        prefix = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-        return prefix, prefix + ex.answer
+        return render_pair(self.tok, ex.prompt, ex.answer)
 
     def __getitem__(self, idx):
         ex = self.examples[idx]
@@ -84,6 +74,46 @@ class ChatSFTDataset(torch.utils.data.Dataset):
         n_prefix = min(len(ids_prefix), len(ids_full))
         labels = [-100] * n_prefix + ids_full[n_prefix:]
         return {"input_ids": ids_full, "labels": labels}
+
+
+def render_pair(tok, prompt: str, answer: str) -> tuple[str, str]:
+    """Native-format SFT split for Gemma 4.
+
+    The template's add_generation_prompt=True variant injects an EMPTY CLOSED
+    thought channel (`<|channel>thought\n<channel|>`) into the prompt. The
+    assistant turn the model was actually trained on looks different:
+
+        <|turn>model\n + answer + <turn|>\n        (no thought channel at all)
+
+    Training on "closed-empty-thought + raw answer" put the frozen base ~2.5 CE
+    above its own native format (measured: 3.71 vs ~1.2), so any loop-adapter
+    "gain" measured against that baseline is mostly format compensation.
+    This function returns the native (prefix, full) pair instead:
+        prefix = user turn + "<|turn>model\n"   (the generation point)
+        full   = prefix + answer + "<turn|>\n"
+    """
+    if not getattr(tok, "chat_template", None):
+        raise RuntimeError(
+            "tokenizer has no chat_template -- download chat_template.jinja from the "
+            "checkpoint repo; training on a guessed format is worthless"
+        )
+    user = [{"role": "user", "content": prompt}]
+    full = tok.apply_chat_template(user + [{"role": "assistant", "content": answer}],
+                                   tokenize=False)
+    prefix = tok.apply_chat_template(user, tokenize=False, add_generation_prompt=False) \
+        + "<|turn>model\n"
+    if not full.startswith(prefix):
+        raise RuntimeError("chat template produced an unexpected assistant layout")
+    return prefix, full
+
+
+def render_prompt(tok, prompt: str) -> str:
+    """Inference prefix matching render_pair's training prefix."""
+    if not getattr(tok, "chat_template", None):
+        raise RuntimeError("tokenizer has no chat_template")
+    return tok.apply_chat_template([{"role": "user", "content": prompt}],
+                                   tokenize=False, add_generation_prompt=False) \
+        + "<|turn>model\n"
 
 
 def collate(batch, pad_token_id: int = 0, pad_to_multiple: int = 8):
