@@ -47,7 +47,7 @@ def extract(text: str):
     return norm_num(m[-1]) if m else None
 
 
-MODES = [
+MODES: list[tuple[str, dict]] = [
     ("T1", dict(loops=1)),
     ("T2", dict(loops=2)),
     ("T3", dict(loops=3)),
