@@ -35,7 +35,7 @@ Code, Rohdaten und die Stellen, an denen ich mich selbst korrigiert habe: github
 
 #Gemma #LocalLLM #OpenSource #LLM #MachineLearning
 
-**1. Kommentar:** Zwei Dinge, die ich unterwegs korrigieren musste. Erstens: die erste Auswertung lief auf GSM8K-Trainingszeilen, die im Training steckten — die schöne Zahl war kontaminiert, erst der Test-Split zählt. Zweitens: der Loop lief zuerst mit `add_generation_prompt=True`, was bei Gemma 4 einen leeren Thought-Kanal einsetzt; das Modell bekam eine Formatvorgabe, die es nicht kennt, und die Generierung sah schlechter aus als sie ist. Wer loopt: erst das Format prüfen, dann den Loop. Was mich interessiert: hat jemand von euch Looping auf einer Karte unter 16 GB laufen?
+**1. Kommentar:** Zwei Dinge, die ich unterwegs korrigieren musste. Erstens: die erste Auswertung lief auf GSM8K-Trainingszeilen, die im Training steckten — die schöne Zahl war kontaminiert, erst der Test-Split zählt. Zweitens: der Loop lief zuerst mit `add_generation_prompt=True`, was bei Gemma 4 einen leeren Thought-Kanal einsetzt; das Modell bekam eine Formatvorgabe, die es nicht kennt, und die Generierung sah schlechter aus als sie ist. Wer loopt: erst das Format prüfen, dann den Loop. Was mich interessiert: hat jemand von euch Looping auf einer Karte unter 16 GB laufen? Code, Tests und Rohdaten: https://github.com/volkergrabbe/gemma4-loop
 
 ---
 
