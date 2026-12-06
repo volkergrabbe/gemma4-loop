@@ -46,11 +46,12 @@ start_server() {
   log "VRAM settled at ${used:-unknown} MiB; starting llama-fast.service"
   systemctl reset-failed llama-fast.service 2>/dev/null || true
   systemctl start llama-fast.service
-  for _ in $(seq 1 120); do
-    curl -s --max-time 3 http://127.0.0.1:8080/v1/models >/dev/null 2>&1 && break
+  # /v1/models answers DURING model load; /health reflects full readiness
+  for _ in $(seq 1 150); do
+    curl -sf --max-time 3 http://127.0.0.1:8080/health >/dev/null 2>&1 && break
     sleep 2
   done
-  if curl -s --max-time 5 http://127.0.0.1:8080/v1/models >/dev/null 2>&1; then
+  if curl -sf --max-time 5 http://127.0.0.1:8080/health >/dev/null 2>&1; then
     log "server back up"
     gpu_used=$(nvidia-smi --query-compute-apps=used_memory --format=csv,noheader,nounits 2>/dev/null | awk '{s+=$1} END {print s+0}')
     [ "$gpu_used" -lt 1000 ] && log "WARNING: llama-fast answers but holds only ${gpu_used} MiB VRAM -- possible CPU-only fallback"

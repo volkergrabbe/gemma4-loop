@@ -36,11 +36,12 @@ start_server() {
   log "VRAM settled at ${used:-unknown} MiB; starting llama-fast.service"
   systemctl reset-failed llama-fast.service 2>/dev/null || true
   systemctl start llama-fast.service
-  for _ in $(seq 1 120); do
-    curl -s --max-time 3 http://127.0.0.1:8080/v1/models >/dev/null 2>&1 && break
+  # /v1/models answers DURING model load; /health reflects full readiness
+  for _ in $(seq 1 150); do
+    curl -sf --max-time 3 http://127.0.0.1:8080/health >/dev/null 2>&1 && break
     sleep 2
   done
-  if curl -s --max-time 5 http://127.0.0.1:8080/v1/models >/dev/null 2>&1; then
+  if curl -sf --max-time 5 http://127.0.0.1:8080/health >/dev/null 2>&1; then
     log "server back up"
     # GPU sanity: a server that fell back to CPU is degraded production --
     # make that loud, not silent.

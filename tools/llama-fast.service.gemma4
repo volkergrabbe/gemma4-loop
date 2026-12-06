@@ -1,0 +1,62 @@
+[Unit]
+Description=llama.cpp CUDA Server (Gemma 4 12B-it Q4_K_M + MTP draft, RTX 4070, Ada sm_89)
+Documentation=file:///home/administrator/src/llama.cpp/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=administrator
+Group=administrator
+WorkingDirectory=/home/administrator
+
+# --- CUDA-Umgebung fuer die KVM-VM mit durchgereichter RTX 4070 ---
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+Environment=GGML_CUDA_NO_PEER_COPY=1
+Environment=GGML_OPENMP_PLACES=cores
+Environment=OMP_NUM_THREADS=4
+
+# --- Modell/Server-Parameter, gemessen auf dieser Hardware (2026-12-06) ---
+#   --model gemma-4-12B-it-Q4_K_M.gguf  7.66 GB, bartowski
+#   --ctx-size 131072   128k Kontext (native max 262144); Nutzer-Entscheidung
+#   --cache-type-k/v q8_0  KV bei 128k ≈ 1.1 GiB (8 Full-Attention-Layer mit
+#                        je 1 globalen KV-Head à 512 dim + 40 SWA-Layer à 1024)
+#   --spec-type draft-mtp --spec-draft-model mtp-gemma-4-12B-it.gguf (253 MB)
+#                        gemessen: Akzeptanz 0.56-0.72, mean len 2.65-3.10,
+#                        ~95 tok/s effektiv, VRAM-Last 9957/12282 MiB
+#   -b 2048 -ub 512     Batch-Groessen
+#   -t 4 -tb 4          4 vCPUs (Threadripper 1920X)
+#   Rollback: altes Unit-File + Qwen3.5-9B-Q5_K_M.gguf liegen unter
+#             /root/BACKUP-20261206-nathan-windowfix/ bzw. models/ (unveraendert)
+ExecStart=/home/administrator/src/llama.cpp/build/bin/llama-server \
+  --model /home/administrator/models/gemma-4-12B-it-Q4_K_M.gguf \
+  --host 0.0.0.0 \
+  --port 8080 \
+  --alias gemma4-12b-fast \
+  --ctx-size 131072 \
+  --parallel 1 \
+  --n-gpu-layers 99 \
+  --flash-attn on \
+  --batch-size 2048 \
+  --ubatch-size 512 \
+  --cache-type-k q8_0 \
+  --cache-type-v q8_0 \
+  --threads 4 \
+  --threads-batch 4 \
+  --no-warmup \
+  --spec-type draft-mtp \
+  --spec-draft-model /home/administrator/models/mtp-gemma-4-12B-it.gguf \
+  --metrics
+
+Restart=always
+RestartSec=10
+TimeoutStartSec=600
+TimeoutStopSec=30
+KillSignal=SIGINT
+StandardOutput=append:/home/administrator/llama-fast.log
+StandardError=append:/home/administrator/llama-fast.log
+
+[Install]
+WantedBy=multi-user.target
